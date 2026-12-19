@@ -2,4 +2,5 @@
 
 pub mod client;
 pub mod crypto;
+pub mod keywords;
 pub mod manifest;

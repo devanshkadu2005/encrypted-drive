@@ -29,12 +29,27 @@ pub struct SpaceKey(pub Key);
 impl SpaceKey {
     /// K_meta: encrypts file manifests, which hold names and chunk keys.
     pub fn meta(&self) -> Key {
+        self.derive(b"encrypted-drive/v1/meta")
+    }
+
+    /// Key for the naive search tokens.
+    pub fn naive_search(&self) -> Key {
+        self.derive(b"encrypted-drive/v1/naive-search")
+    }
+
+    fn derive(&self, purpose: &[u8]) -> Key {
         let mut out = [0; 32];
         Hkdf::<Sha256>::new(None, &self.0)
-            .expand(b"encrypted-drive/v1/meta", &mut out)
+            .expand(purpose, &mut out)
             .expect("32 bytes is a valid HKDF length");
         out
     }
+}
+
+/// The strawman search: each word always gives the same token. That is the weakness the
+/// attack lab exploits, so nothing uses this unless it is asked for.
+pub fn naive_token(key: &Key, word: &str) -> [u8; 32] {
+    *blake3::keyed_hash(key, word.as_bytes()).as_bytes()
 }
 
 /// Zero-pad to the next power of two (at least 4 KiB) so only a rounded size leaks.
@@ -98,6 +113,7 @@ mod tests {
     fn meta_key_is_not_the_space_key() {
         let space = SpaceKey(random());
         assert_ne!(space.meta(), space.0);
+        assert_ne!(space.meta(), space.naive_search());
         assert_eq!(space.meta(), SpaceKey(space.0).meta());
     }
 }
