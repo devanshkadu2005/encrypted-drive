@@ -8,6 +8,7 @@ use std::{
 use drive_core::{
     client::{Client, Uploaded},
     crypto::{CHUNK, Key, SpaceKey, random},
+    keywords,
 };
 use tempfile::TempDir;
 
@@ -22,7 +23,7 @@ impl Setup {
     fn new() -> Self {
         let dir = TempDir::new().unwrap();
         let server = tokio::runtime::Runtime::new().unwrap();
-        let app = drive_server::app(&dir.path().join("server")).unwrap();
+        let app = drive_server::app(&dir.path().join("server"), false).unwrap();
         let listener = server
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .unwrap();
@@ -46,12 +47,27 @@ impl Setup {
 
     /// Upload `data` as `name` from a client that knows only the key.
     fn put(&self, name: &str, data: &[u8]) -> Uploaded {
+        self.put_indexed(name, data, "")
+    }
+
+    /// Same, searchable by the words in `text`.
+    fn put_indexed(&self, name: &str, data: &[u8], text: &str) -> Uploaded {
         let input = self.path("input");
         fs::write(&input, data).unwrap();
         let client = self.client();
         client
-            .put(&mut client.list().unwrap(), name, &input)
+            .put(
+                &mut client.list().unwrap(),
+                name,
+                &input,
+                keywords::of_text(text),
+            )
             .unwrap()
+    }
+
+    fn search(&self, word: &str) -> Vec<String> {
+        let client = self.client();
+        client.search(&client.list().unwrap(), word).unwrap()
     }
 
     fn get(&self, name: &str) -> anyhow::Result<Vec<u8>> {
@@ -136,7 +152,7 @@ fn equal_chunks_never_share_a_blob() {
 fn server_stores_no_plaintext_and_only_padded_sizes() {
     let s = Setup::new();
     let secret = b"the-secret-word";
-    s.put("secret-name.txt", &secret.repeat(1000));
+    s.put_indexed("secret-name.txt", &secret.repeat(1000), "pipeline");
 
     let mut stored = s.blobs();
     assert_eq!(fs::metadata(&stored[0]).unwrap().len(), 16384 + 24 + 16);
@@ -144,7 +160,7 @@ fn server_stores_no_plaintext_and_only_padded_sizes() {
     assert!(stored.len() >= 2);
     for path in stored {
         let bytes = fs::read(&path).unwrap();
-        for needle in [&secret[..], b"secret-name", &s.key] {
+        for needle in [&secret[..], b"secret-name", b"pipeline", &s.key] {
             let found = bytes.windows(needle.len()).any(|w| w == needle);
             assert!(!found, "plaintext in {path:?}");
         }
@@ -185,7 +201,7 @@ fn stale_client_cannot_overwrite_a_newer_version() {
     let mut stale_files = stale.list().unwrap();
     s.put("f", b"two");
     fs::write(s.path("input"), b"three").unwrap();
-    let result = stale.put(&mut stale_files, "f", &s.path("input"));
+    let result = stale.put(&mut stale_files, "f", &s.path("input"), Default::default());
     assert!(result.unwrap_err().to_string().contains("try again"));
     assert_eq!(s.get("f").unwrap(), b"two");
 }
@@ -197,4 +213,21 @@ fn download_never_overwrites() {
     fs::write(s.path("output"), b"precious").unwrap();
     assert!(s.get("f").is_err());
     assert_eq!(fs::read(s.path("output")).unwrap(), b"precious");
+}
+
+#[test]
+fn search_follows_edits() {
+    let s = Setup::new();
+    s.put_indexed("a", b"1", "gas pipeline");
+    s.put_indexed("b", b"2", "pipeline price");
+    assert_eq!(s.search("Pipeline"), ["a", "b"]);
+    assert_eq!(s.search("gas"), ["a"]);
+    assert!(s.search("unknown").is_empty());
+
+    s.put_indexed("a", b"1", "gas price"); // only the words changed
+    assert_eq!(s.search("pipeline"), ["b"]);
+    assert_eq!(s.search("price"), ["a", "b"]);
+    s.put("b", b"2"); // no longer searchable
+    assert!(s.search("pipeline").is_empty());
+    assert_eq!(s.search("price"), ["a"]);
 }

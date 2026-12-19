@@ -1,7 +1,7 @@
 //! Sync client: encrypts on this device and talks to the server over HTTP.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs::{self, File},
     io::{Read, Write},
     path::Path,
@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 use crate::{
-    crypto::{CHUNK, Key, MAX_SEALED_CHUNK, SpaceKey, open, pad, random, seal},
+    crypto::{CHUNK, Key, MAX_SEALED_CHUNK, SpaceKey, naive_token, open, pad, random, seal},
     manifest::{ChunkRef, Commit, Id, Manifest, StoredManifest},
 };
 
@@ -18,6 +18,7 @@ pub struct Client {
     http: ureq::Agent,
     server: String,
     meta: Key,
+    naive: Key,
 }
 
 pub struct RemoteFile {
@@ -38,6 +39,7 @@ impl Client {
             http: ureq::agent(),
             server: server.trim_end_matches('/').to_owned(),
             meta: space.meta(),
+            naive: space.naive_search(),
         }
     }
 
@@ -58,12 +60,14 @@ impl Client {
         Ok(files)
     }
 
-    /// Upload `path` as `name`. `files` comes from [`Client::list`] and is kept up to date.
+    /// Upload `path` as `name`, searchable by `keywords` through the naive index.
+    /// `files` comes from [`Client::list`] and is kept up to date.
     pub fn put(
         &self,
         files: &mut HashMap<String, RemoteFile>,
         name: &str,
         path: &Path,
+        keywords: BTreeSet<String>,
     ) -> Result<Uploaded> {
         let input = File::open(path).with_context(|| format!("can't open {path:?}"))?;
         let old = files.get(name);
@@ -113,11 +117,15 @@ impl Client {
             name: name.to_owned(),
             size,
             chunks,
+            keywords: keywords.into_iter().collect(),
         };
         if old.is_some_and(|f| f.manifest == manifest) {
             return Ok(uploaded);
         }
 
+        let before: BTreeSet<_> = old.iter().flat_map(|f| &f.manifest.keywords).collect();
+        let after: BTreeSet<_> = manifest.keywords.iter().collect();
+        let token = |w: &&String| naive_token(&self.naive, w);
         let delete = reusable.into_values().flatten().map(|c| c.blob).collect();
         let (id, expected_version) = old.map_or_else(|| (random(), 0), |f| (f.id, f.version));
         let version = expected_version + 1;
@@ -125,6 +133,8 @@ impl Client {
             expected_version,
             manifest: manifest.seal(&self.meta, &id, version)?,
             delete,
+            naive_add: after.difference(&before).map(token).collect(),
+            naive_remove: before.difference(&after).map(token).collect(),
         };
         let sent = self
             .http
@@ -143,6 +153,21 @@ impl Client {
         };
         files.insert(name.to_owned(), file);
         Ok(uploaded)
+    }
+
+    /// Names of the files containing `word`, found by the server through the naive index.
+    pub fn search(&self, files: &HashMap<String, RemoteFile>, word: &str) -> Result<Vec<String>> {
+        let token = naive_token(&self.naive, &word.to_lowercase());
+        let hits: Vec<Id> =
+            postcard::from_bytes(&self.get(&format!("/naive/{}", hex::encode(token)), u64::MAX)?)?;
+        let hits: BTreeSet<Id> = hits.into_iter().collect();
+        let mut names: Vec<_> = files
+            .iter()
+            .filter(|(_, f)| hits.contains(&f.id))
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        Ok(names)
     }
 
     /// Download into a new file at `out`. Never overwrites, and leaves nothing on failure.

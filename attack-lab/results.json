@@ -1,0 +1,42 @@
+{
+  "scheme": "naive",
+  "emails": 5000,
+  "vocabulary": 3000,
+  "index entries": 374637,
+  "upload seconds": 21,
+  "file injection": {
+    "known words": {
+      "emails sent": 12,
+      "adaptive, before any repeat": {
+        "recovered": 1.0,
+        "wrong": 0.0,
+        "searches": 500
+      },
+      "victim's index entries decoded without any search": 0.741,
+      "non-adaptive": {
+        "recovered": 1.0,
+        "wrong": 0.0,
+        "searches": 500
+      }
+    },
+    "guessed words": {
+      "emails sent": 12,
+      "adaptive, before any repeat": {
+        "recovered": 0.96,
+        "wrong": 0.0,
+        "searches": 500
+      },
+      "victim's index entries decoded without any search": 0.719,
+      "non-adaptive": {
+        "recovered": 0.96,
+        "wrong": 0.0,
+        "searches": 500
+      }
+    }
+  },
+  "count attack, attacker has every email": {
+    "recovered": 1.0,
+    "wrong": 0.0,
+    "searches": 390
+  }
+}

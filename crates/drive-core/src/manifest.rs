@@ -20,11 +20,13 @@ pub struct Manifest {
     pub name: String,
     pub size: u64,
     pub chunks: Vec<ChunkRef>,
+    /// Sorted words this version is indexed under. Empty if it is not searchable.
+    pub keywords: Vec<String>,
 }
 
 /// Binds a manifest to its file and version, so the server can't swap them around.
 fn aad(file: &Id, version: u64) -> Vec<u8> {
-    [&b"manifest/v1"[..], file, &version.to_be_bytes()].concat()
+    [&b"manifest/v2"[..], file, &version.to_be_bytes()].concat()
 }
 
 impl Manifest {
@@ -54,6 +56,9 @@ pub struct Commit {
     pub manifest: Vec<u8>,
     /// Blobs only the replaced version used.
     pub delete: Vec<Id>,
+    /// Naive search tokens this version adds and drops.
+    pub naive_add: Vec<[u8; 32]>,
+    pub naive_remove: Vec<[u8; 32]>,
 }
 
 /// One row of `GET /manifests`.
@@ -81,6 +86,7 @@ mod tests {
             name: "a.txt".into(),
             size: 3,
             chunks: vec![chunk],
+            keywords: vec!["pipeline".into()],
         };
         let sealed = m.seal(&meta, &file, 1).unwrap();
         assert_eq!(Manifest::open(&meta, &file, 1, &sealed).unwrap(), m);

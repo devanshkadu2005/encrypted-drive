@@ -28,12 +28,14 @@ struct Store {
     // ponytail: one lock around one connection; use a pool if requests queue up.
     db: Mutex<Connection>,
     blobs: PathBuf,
+    /// Keep a record of every search, as a curious server would. For the attack lab.
+    curious: bool,
 }
 
 type Shared = State<Arc<Store>>;
 type Reply<T> = Result<T, StatusCode>;
 
-pub fn app(data: &Path) -> anyhow::Result<Router> {
+pub fn app(data: &Path, curious: bool) -> anyhow::Result<Router> {
     let blobs = data.join("blobs");
     fs::create_dir_all(&blobs)?;
     let db = Connection::open(data.join("drive.db"))?;
@@ -41,11 +43,18 @@ pub fn app(data: &Path) -> anyhow::Result<Router> {
         "PRAGMA journal_mode = WAL;
          CREATE TABLE IF NOT EXISTS manifests (
              file BLOB PRIMARY KEY, version INTEGER NOT NULL, manifest BLOB NOT NULL
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS naive_index (
+             token BLOB NOT NULL, file BLOB NOT NULL, PRIMARY KEY (token, file)
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS seen_searches (
+             seq INTEGER PRIMARY KEY, token BLOB NOT NULL
          ) STRICT;",
     )?;
     let store = Arc::new(Store {
         db: Mutex::new(db),
         blobs,
+        curious,
     });
     let chunks = put(put_chunk).layer(DefaultBodyLimit::max(MAX_SEALED_CHUNK));
     let commits = post(commit).layer(DefaultBodyLimit::max(MAX_COMMIT));
@@ -53,11 +62,12 @@ pub fn app(data: &Path) -> anyhow::Result<Router> {
         .route("/chunks/{id}", chunks.get(get_chunk))
         .route("/manifests", get(list))
         .route("/manifests/{file}", commits)
+        .route("/naive/{token}", get(naive_search))
         .with_state(store))
 }
 
 async fn put_chunk(State(s): Shared, UrlPath(id): UrlPath<String>, body: Bytes) -> Reply<()> {
-    let id = parse_id(&id)?;
+    let id = parse_hex(&id)?;
     blocking(move || {
         let path = s.blob(&id);
         if path.exists() {
@@ -75,7 +85,7 @@ async fn put_chunk(State(s): Shared, UrlPath(id): UrlPath<String>, body: Bytes) 
 }
 
 async fn get_chunk(State(s): Shared, UrlPath(id): UrlPath<String>) -> Reply<Vec<u8>> {
-    let id = parse_id(&id)?;
+    let id = parse_hex(&id)?;
     blocking(move || {
         fs::read(s.blob(&id)).map_err(|e| match e.kind() {
             ErrorKind::NotFound => StatusCode::NOT_FOUND,
@@ -93,8 +103,17 @@ async fn list(State(s): Shared) -> Reply<Vec<u8>> {
     .await
 }
 
+async fn naive_search(State(s): Shared, UrlPath(token): UrlPath<String>) -> Reply<Vec<u8>> {
+    let token = parse_hex(&token)?;
+    blocking(move || {
+        let files = s.naive_search(&token).map_err(internal)?;
+        postcard::to_stdvec(&files).map_err(internal)
+    })
+    .await
+}
+
 async fn commit(State(s): Shared, UrlPath(file): UrlPath<String>, body: Bytes) -> Reply<()> {
-    let file = parse_id(&file)?;
+    let file = parse_hex(&file)?;
     let c: Commit = postcard::from_bytes(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     blocking(move || {
         if !s.commit(&file, &c).map_err(internal)? {
@@ -127,6 +146,16 @@ impl Store {
         rows.collect()
     }
 
+    fn naive_search(&self, token: &[u8; 32]) -> rusqlite::Result<Vec<Id>> {
+        let db = self.db.lock().unwrap();
+        if self.curious {
+            db.execute("INSERT INTO seen_searches (token) VALUES (?1)", [token])?;
+        }
+        db.prepare_cached("SELECT file FROM naive_index WHERE token = ?1")?
+            .query_map([token], |r| r.get(0))?
+            .collect()
+    }
+
     /// Returns false if the file is no longer at the version the client replaced.
     fn commit(&self, file: &Id, c: &Commit) -> rusqlite::Result<bool> {
         let mut db = self.db.lock().unwrap();
@@ -146,14 +175,26 @@ impl Store {
             "INSERT OR REPLACE INTO manifests (file, version, manifest) VALUES (?1, ?2, ?3)",
             (file, current + 1, &c.manifest),
         )?;
+        {
+            let mut add =
+                tx.prepare_cached("INSERT INTO naive_index (token, file) VALUES (?1, ?2)")?;
+            for token in &c.naive_add {
+                add.execute((token, file))?;
+            }
+            let mut remove =
+                tx.prepare_cached("DELETE FROM naive_index WHERE token = ?1 AND file = ?2")?;
+            for token in &c.naive_remove {
+                remove.execute((token, file))?;
+            }
+        }
         tx.commit()?;
         Ok(true)
     }
 }
 
-/// Only 32 hex digits are accepted, so an ID can never point outside the blob folder.
-fn parse_id(s: &str) -> Reply<Id> {
-    let mut id = [0; 16];
+/// Only hex of the exact length is accepted, so an ID can never point outside the blob folder.
+fn parse_hex<const N: usize>(s: &str) -> Reply<[u8; N]> {
+    let mut id = [0; N];
     hex::decode_to_slice(s, &mut id).map_err(|_| StatusCode::BAD_REQUEST)?;
     Ok(id)
 }
