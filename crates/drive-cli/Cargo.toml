@@ -9,4 +9,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
 drive-core = { path = "../drive-core" }

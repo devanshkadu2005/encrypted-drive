@@ -1,1 +1,5 @@
-//! Client core: keys, chunking, encryption, search. Empty until M1.
+//! Client core: keys, encryption, manifests and the sync client.
+
+pub mod client;
+pub mod crypto;
+pub mod manifest;
