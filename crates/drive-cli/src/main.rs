@@ -1,24 +1,22 @@
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::Write,
+    io::{IsTerminal, Write, stdin},
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use drive_core::{
+    account::{self, Account},
     client::{Change, Client},
-    crypto::{SpaceKey, random},
     keywords,
 };
 
 /// End-to-end encrypted drive.
 #[derive(Parser)]
 struct Args {
-    #[arg(long, default_value = "http://127.0.0.1:8080")]
-    server: String,
-    /// The space key. Anyone with this file can read everything; losing it loses everything.
+    /// Where this device keeps its login. Anyone with this file can read all your files.
     #[arg(long, default_value = "drive.key")]
     key: PathBuf,
     #[command(subcommand)]
@@ -27,8 +25,14 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create a new key file
-    Init,
+    /// Create an account and log in. A forgotten password can't be reset
+    Register(Login),
+    /// Log in on this device
+    Login(Login),
+    /// Log out and delete the login file
+    Logout,
+    /// Change the password and log out every other device
+    Passwd,
     /// Upload files and folders, or new versions of them
     Put {
         /// Don't make .txt, .md and .eml files searchable
@@ -62,10 +66,37 @@ enum Command {
     Ls,
 }
 
+#[derive(clap::Args)]
+struct Login {
+    user: String,
+    #[arg(long, default_value = "http://127.0.0.1:8080")]
+    server: String,
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     match &args.command {
-        Command::Init => return init(&args.key),
+        Command::Register(Login { user, server }) => {
+            check_logged_out(&args.key)?;
+            let password = new_password()?;
+            return save(&args.key, &account::register(server, user, &password)?);
+        }
+        Command::Login(Login { user, server }) => {
+            check_logged_out(&args.key)?;
+            let password = password("Password: ")?;
+            return save(&args.key, &account::login(server, user, &password)?);
+        }
+        Command::Passwd => {
+            let old = password("Current password: ")?;
+            let account = load(&args.key)?.change_password(&old, &new_password()?)?;
+            return save(&args.key, &account);
+        }
+        Command::Logout => {
+            // Delete the file even if the server can't be reached.
+            let result = load(&args.key)?.logout();
+            fs::remove_file(&args.key)?;
+            return result.context("logged out here, but the server still has the session");
+        }
         Command::Keywords { paths } => {
             for path in walk(paths)? {
                 let words = Vec::from_iter(keywords::of_file(&path, &fs::read(&path)?));
@@ -75,10 +106,14 @@ fn main() -> Result<()> {
         }
         _ => {}
     }
-    let client = Client::new(&args.server, &load_key(&args.key)?);
+    let client = Client::new(&load(&args.key)?)?;
     let mut files = client.list()?;
     match args.command {
-        Command::Init | Command::Keywords { .. } => unreachable!(),
+        Command::Register(_)
+        | Command::Login(_)
+        | Command::Logout
+        | Command::Passwd
+        | Command::Keywords { .. } => unreachable!(),
         Command::Put {
             no_index,
             naive_index,
@@ -166,28 +201,51 @@ fn walk(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-// ponytail: the key is stored unencrypted until M4 wraps it under the login.
-fn init(path: &Path) -> Result<()> {
+/// Asks on the terminal without showing the input. In scripts, reads a line instead.
+fn password(prompt: &str) -> Result<String> {
+    if stdin().is_terminal() {
+        return Ok(rpassword::prompt_password(prompt)?);
+    }
+    let mut line = String::new();
+    stdin().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).into())
+}
+
+fn new_password() -> Result<String> {
+    let new = password("New password (it can't be reset if you forget it): ")?;
+    if stdin().is_terminal() {
+        ensure!(new == password("Again: ")?, "the passwords differ");
+    }
+    Ok(new)
+}
+
+fn check_logged_out(path: &Path) -> Result<()> {
+    ensure!(!path.exists(), "{path:?} exists; run `logout` first");
+    Ok(())
+}
+
+// ponytail: protected only by file permissions, like an SSH key without a passphrase.
+// The desktop app (M6) can use the system keychain.
+fn save(path: &Path, account: &Account) -> Result<()> {
+    let tmp = path.with_extension("key-tmp");
+    let _ = fs::remove_file(&tmp); // left by a crash; a new file gets the right permissions
     let mut options = File::options();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options
-        .open(path)
-        .with_context(|| format!("can't create {path:?}"))?;
-    file.write_all(&random::<32>())?;
+        .open(&tmp)
+        .with_context(|| format!("can't create {tmp:?}"))?;
+    file.write_all(&postcard::to_stdvec(account)?)?;
     file.sync_all()?;
-    println!(
-        "created {}. Back it up: without it your files are lost.",
-        path.display()
-    );
+    drop(file);
+    fs::rename(&tmp, path)?;
+    println!("logged in as {}", account.user);
     Ok(())
 }
 
-fn load_key(path: &Path) -> Result<SpaceKey> {
-    let bytes = fs::read(path).with_context(|| format!("can't read {path:?}; run `init` first"))?;
-    let key = bytes
-        .try_into()
-        .map_err(|_| anyhow!("{path:?} is not a key file"))?;
-    Ok(SpaceKey(key))
+fn load(path: &Path) -> Result<Account> {
+    let bytes = fs::read(path)
+        .with_context(|| format!("can't read {path:?}; run `register` or `login` first"))?;
+    postcard::from_bytes(&bytes).with_context(|| format!("{path:?} is not a login file"))
 }
