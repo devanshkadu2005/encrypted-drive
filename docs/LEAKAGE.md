@@ -7,6 +7,7 @@ Design-time list. Each row gets a measured number or a test when its milestone l
 |---|---|
 | File size, rounded | Full 1 MiB chunks plus a last chunk padded to a power of two (minimum 4 KiB) |
 | File structure | Which blobs make up a version, and version numbers |
+| Manifest size, rounded | Padded to a power of two (minimum 4 KiB). Grows with the number of chunks and the length of the name |
 | Index size | One entry per keyword per add or delete. It never shrinks, because v1 has no clean-up |
 | Sharing graph | Members of each space, when each joined or was revoked, number of epochs |
 
