@@ -46,7 +46,7 @@ class View:
 
 
 def main():
-    saved = json.loads((DATA / "run" / "count.json").read_text(encoding="utf-8"))
+    saved = json.loads((DATA / "run" / "naive" / "count.json").read_text(encoding="utf-8"))
     known = {w: int(d, 16) for w, d in saved["known"].items()}
     searches = [(int(s, 16), w) for s, w in zip(saved["seen"], saved["truth"])]
     theirs = BasicCount(View("known", known))
