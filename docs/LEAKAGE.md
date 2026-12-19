@@ -14,17 +14,18 @@ Design-time list. Each row gets a measured number or a test when its milestone l
 ## To the server: on upload, edit and delete
 | Leak | Detail |
 |---|---|
-| Keywords per file | Number of index entries sent. Batching several files blurs it |
-| Keywords changed per edit | Number of entries added and removed |
+| Keywords per upload | Number of index entries sent. Files uploaded together (up to 1,000) are mixed, so only a file uploaded alone shows its own count |
+| Keywords changed per edit or delete | Total number of changes. Adds and deletes look the same |
+| Vocabulary size, rounded | The counter table is padded to a power of two |
 | Changed chunk positions | An edit re-uploads only the changed chunks |
 | Timing | When each upload, download, edit and delete happens |
 
 ## To the server: on search
 | Leak | Detail |
 |---|---|
-| Entries per keyword | Number of addresses requested, across all epochs |
+| Entries per keyword | Number of addresses requested, and how many came from each upload |
 | Search pattern | Whether a search repeats an earlier one |
-| Access pattern | Which manifests and files the client then fetches |
+| Access pattern | Which files the client then downloads. The search itself does not reveal them |
 | Update history | Timestamps of every past add and delete of the searched keyword: Updates(w) in Mitra's Theorem 3.1 |
 
 ## Naive search (only with `--naive-index`)
@@ -38,14 +39,26 @@ Each word always becomes the same token, so the server can also tell:
 - Keywords of files deleted before they joined, and the order of adds and deletes, for every epoch they hold a key for.
 
 ## Attacks
-Share of searches recovered. 5,000 sent Enron emails, 500 searches drawn by word frequency from the victim's 3,000 most common words, 12 planted emails. Setup: [attack-lab](../attack-lab/README.md).
+Share of searches the server works out. 5,000 sent Enron emails, 500 searches drawn by word frequency from the victim's 3,000 most common words, 12 planted emails. Setup: [attack-lab](../attack-lab/README.md).
 
-| Attack | Naive scheme (B) | Mitra (C) |
+| Attack | Naive scheme | Mitra |
 |---|---|---|
-| Adaptive file injection, before the query repeats | **100%** (96% if the attacker guesses the words) | expected to fail; measured at M3 |
-| Adaptive file injection, after the query repeats | same as above | expected to work; measured at M3 |
-| Non-adaptive file injection | **100%** (96% if the attacker guesses the words) | expected to work; measured at M3 |
-| Words read from the index with no search at all | **74%** of entries (72% with guessed words) | expected to fail; measured at M3 |
-| Count, attacker already has every email | **100%** of distinct searches | not measured yet |
+| Emails planted after the search, search not repeated (adaptive) | **100%** (96%) | **0%** (0%) |
+| Same, once the search is repeated | 100% (96%) | **100%** (96%) |
+| Emails planted before the search (non-adaptive) | 100% (96%) | **100%** (96%) |
+| Words read from the index with no search at all | 74% (72%) of entries | **0%** |
+| Count: attacker already has a copy of every email | 100% of distinct searches | **99.7%** of distinct searches |
 
-Searches drawn by frequency favour common words, which are the easiest to guess.
+In brackets: the attacker guesses the common words from other people's mail instead of knowing them.
+
+What this means:
+- Mitra protects searches you made in the past from emails planted later, and the index itself reveals nothing. That is what forward privacy buys, and it is all it buys here.
+- It does **not** protect a search made after emails were planted.
+- It does **not** protect you from someone who already has your emails. Seeing how many entries of each upload a search touches is enough.
+- The planted emails were each uploaded on their own. If several arrive in one upload, the server only learns how many of them contain the word.
+- Searches drawn by frequency favour common words, which are the easiest to guess.
+
+## Rule: a counter is never used twice
+Two index entries with the same word and counter would share an address, telling the server that two files contain the same word. The server sees entries even when it rejects an upload. So the client first claims counters on the server, and only then sends entries. Failed uploads leave gaps, which searches skip.
+
+**Known gap:** restoring the server from an old backup would roll the counters back, and the next upload would reuse them. Don't restore a backup without re-indexing into a new space.

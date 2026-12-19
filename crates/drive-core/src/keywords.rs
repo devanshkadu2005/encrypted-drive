@@ -12,12 +12,21 @@ const STOP_WORDS: &str = "about above after again all also and any are because b
     them then there these they this those through too under until very was were what when where \
     which while who whom why will with would you your yours yourself";
 
+fn extension(path: &Path) -> String {
+    let extension = path.extension().unwrap_or_default();
+    extension.to_string_lossy().to_lowercase()
+}
+
+/// Whether files of this type can be searched, so others need not be read.
+pub fn supports(path: &Path) -> bool {
+    matches!(extension(path).as_str(), "txt" | "md" | "eml")
+}
+
 /// Keywords of a plain text file or an email's subject and body. Other types have none.
 pub fn of_file(path: &Path, bytes: &[u8]) -> BTreeSet<String> {
-    let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
-    match extension.to_str() {
-        Some("txt" | "md") => of_text(&String::from_utf8_lossy(bytes)),
-        Some("eml") => {
+    match extension(path).as_str() {
+        "txt" | "md" => of_text(&String::from_utf8_lossy(bytes)),
+        "eml" => {
             let Some(mail) = mail_parser::MessageParser::default().parse(bytes) else {
                 return BTreeSet::new();
             };

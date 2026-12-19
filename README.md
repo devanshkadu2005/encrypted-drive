@@ -2,19 +2,21 @@
 
 An end-to-end encrypted drive whose server can search your files without learning the words you search for, plus the attacks that show what it still leaks.
 
-**Status: M2.** Encrypted upload and download work from the command line. The only search so far is a deliberately weak one, built to be broken by the [attack lab](attack-lab/README.md); it is off unless you pass `--naive-index`. No login or sharing yet. Not for real data: the key file is stored unencrypted and the server has no login, so it only listens on localhost.
+**Status: M3.** Encrypted upload, download, delete and search work from the command line. Search uses [Mitra](crates/drive-core/src/mitra.rs) (CCS 2018). A deliberately weak search is kept behind `--naive-index` so the [attack lab](attack-lab/README.md) can compare them. No login or sharing yet. Not for real data: the key file is stored unencrypted and the server has no login, so it only listens on localhost.
 
 ## Try it
 ```
 cargo run --release -p drive-server
 cargo run --release -p drive-cli -- init
 cargo run --release -p drive-cli -- put notes.txt
+cargo run --release -p drive-cli -- search pipeline
 cargo run --release -p drive-cli -- ls
 cargo run --release -p drive-cli -- get notes.txt copy.txt
 ```
 
 ## Where things are
 - `crates/drive-core/src/crypto.rs`: key derivation, padding, encryption
+- `crates/drive-core/src/mitra.rs`: the searchable index
 - `crates/drive-core/src/manifest.rs`: the encrypted description of each file version
 - `crates/drive-core/src/client.rs`: upload, download and search, reusing unchanged chunks
 - `crates/drive-core/src/keywords.rs`: which words a file can be found by

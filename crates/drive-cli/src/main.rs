@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use drive_core::{
-    client::Client,
+    client::{Change, Client},
     crypto::{SpaceKey, random},
     keywords,
 };
@@ -31,17 +31,28 @@ enum Command {
     Init,
     /// Upload files and folders, or new versions of them
     Put {
-        /// Make .txt, .md and .eml files searchable with the NAIVE scheme. The server can
-        /// recover the words (see attack-lab); do not use it for anything private.
+        /// Don't make .txt, .md and .eml files searchable
         #[arg(long)]
+        no_index: bool,
+        /// Index with the NAIVE scheme instead. The server can recover the words (see
+        /// attack-lab); do not use it for anything private.
+        #[arg(long, conflicts_with = "no_index")]
         naive_index: bool,
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
     /// Download a file by the name `ls` shows
     Get { name: String, out: PathBuf },
-    /// Find files by word (only files uploaded with --naive-index)
+    /// Delete files
+    Rm {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    /// Find files by word
     Search {
+        /// Search files uploaded with --naive-index instead
+        #[arg(long)]
+        naive_index: bool,
         #[arg(required = true)]
         words: Vec<String>,
     },
@@ -68,23 +79,40 @@ fn main() -> Result<()> {
     let mut files = client.list()?;
     match args.command {
         Command::Init | Command::Keywords { .. } => unreachable!(),
-        Command::Put { naive_index, paths } => {
-            for path in walk(&paths)? {
+        Command::Put {
+            no_index,
+            naive_index,
+            paths,
+        } => {
+            let paths = walk(&paths)?;
+            let total = paths.len();
+            let changes = paths.into_iter().map(|path| {
                 let name = path
                     .to_str()
                     .with_context(|| format!("{path:?} is not valid Unicode"))?
                     .replace('\\', "/");
                 // ponytail: reads a searchable file whole; stream it if huge text files matter.
-                let words = match naive_index {
+                let keywords = match keywords::supports(&path) && !no_index {
                     true => keywords::of_file(&path, &fs::read(&path)?),
                     false => BTreeSet::new(),
                 };
-                let up = client.put(&mut files, &name, &path, words)?;
-                println!(
-                    "{name}: {} chunks uploaded, {} unchanged",
-                    up.new_chunks, up.reused_chunks
-                );
-            }
+                Ok(Change::Put {
+                    name,
+                    path,
+                    keywords,
+                    naive: naive_index,
+                })
+            });
+            let done = client.apply(&mut files, changes)?;
+            println!(
+                "{total} files, {} changed: {} chunks uploaded, {} unchanged",
+                done.changed_files, done.new_chunks, done.reused_chunks
+            );
+        }
+        Command::Rm { names } => {
+            let names = BTreeSet::from_iter(names);
+            let changes = names.into_iter().map(|name| Ok(Change::Remove { name }));
+            client.apply(&mut files, changes)?;
         }
         Command::Get { name, out } => {
             let file = files
@@ -92,9 +120,15 @@ fn main() -> Result<()> {
                 .with_context(|| format!("no file named {name}"))?;
             client.download(file, &out)?;
         }
-        Command::Search { words } => {
-            for word in words {
-                let names = client.search(&files, &word)?;
+        Command::Search { naive_index, words } => {
+            let found = match naive_index {
+                true => words
+                    .iter()
+                    .map(|w| client.naive_search(&files, w))
+                    .collect(),
+                false => client.search(&files, &words),
+            };
+            for (word, names) in words.iter().zip(found?) {
                 println!("{word}: {} files", names.len());
                 for name in names {
                     println!("  {name}");
