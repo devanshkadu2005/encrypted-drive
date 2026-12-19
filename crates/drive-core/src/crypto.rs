@@ -6,6 +6,7 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
 };
 use hkdf::Hkdf;
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 pub const CHUNK: usize = 1024 * 1024;
@@ -24,6 +25,7 @@ pub fn random<const N: usize>() -> [u8; N] {
 }
 
 /// One random key per space. Purpose keys are derived from it and never stored.
+#[derive(Serialize, Deserialize, Clone)]
 pub struct SpaceKey(pub Key);
 
 impl SpaceKey {
@@ -42,18 +44,28 @@ impl SpaceKey {
         self.derive(b"encrypted-drive/v1/mitra-counters")
     }
 
+    /// Key for the tag that stops two devices from creating the same file name.
+    pub fn names(&self) -> Key {
+        self.derive(b"encrypted-drive/v1/names")
+    }
+
     /// Key for the naive search tokens.
     pub fn naive_search(&self) -> Key {
         self.derive(b"encrypted-drive/v1/naive-search")
     }
 
     fn derive(&self, purpose: &[u8]) -> Key {
-        let mut out = [0; 32];
-        Hkdf::<Sha256>::new(None, &self.0)
-            .expand(purpose, &mut out)
-            .expect("32 bytes is a valid HKDF length");
-        out
+        derive(&self.0, purpose)
     }
+}
+
+/// HKDF-SHA256. `secret` must already be hard to guess.
+pub fn derive(secret: &[u8], purpose: &[u8]) -> Key {
+    let mut out = [0; 32];
+    Hkdf::<Sha256>::new(None, secret)
+        .expand(purpose, &mut out)
+        .expect("32 bytes is a valid HKDF length");
+    out
 }
 
 /// The strawman search: each word always gives the same token. That is the weakness the
@@ -127,6 +139,7 @@ mod tests {
             space.meta(),
             space.mitra_search(),
             space.mitra_counters(),
+            space.names(),
             space.naive_search(),
         ];
         assert_eq!(std::collections::BTreeSet::from(keys).len(), keys.len());

@@ -9,7 +9,7 @@ File contents, file names, keywords and search queries. The server must never se
 3. **An outside sender who injects content.** The owner imports mail written by others through the normal upload path, so an attacker can choose the text of some indexed files. The server may cooperate with the sender.
 
 ## Trusted
-- The owner's device and any device they log in on.
+- The owner's device and any device they log in on, including the login file kept there.
 - Current members, with the space's whole index history, including the keywords of deleted files (see LEAKAGE.md).
 
 ## Out of scope for v1

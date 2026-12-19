@@ -25,8 +25,9 @@ SEARCHES = 500
 BATCH_FILES = 1000  # files per upload, as in drive-core
 
 
-def cli(*args, cwd=LAB):
-    done = subprocess.run([BIN / "drive-cli", *args], cwd=cwd, capture_output=True, encoding="utf-8")
+def cli(*args, cwd=LAB, stdin=""):
+    command = [BIN / "drive-cli", *args]
+    done = subprocess.run(command, cwd=cwd, input=stdin, capture_output=True, encoding="utf-8")
     if done.returncode:
         raise RuntimeError(done.stderr)
     return done.stdout
@@ -61,15 +62,15 @@ class Experiment:
         self.flags = ["--naive-index"] if view.name == "naive" else []
         self.port = port
 
-    def cli(self, *args):
-        return cli("--server", f"http://127.0.0.1:{self.port}", "--key", "drive.key", *args, cwd=self.dir)
+    def cli(self, *args, **kwargs):
+        return cli(*args, cwd=self.dir, **kwargs)
 
     def put(self, path):
         self.cli("put", *self.flags, path)
 
     def run(self):
         command = [BIN / "drive-server", "--data", self.dir / "server", "--port", str(self.port)]
-        server = subprocess.Popen([*command, "--curious"], stdout=subprocess.DEVNULL)
+        server = subprocess.Popen([*command, "--curious", "--allow-signup"], stdout=subprocess.DEVNULL)
         try:
             time.sleep(1)
             return self.attack()
@@ -79,7 +80,8 @@ class Experiment:
 
     def attack(self):
         # Victim: upload the mailbox, then search, before the attacker sends anything.
-        self.cli("init")
+        url = f"http://127.0.0.1:{self.port}"
+        self.cli("register", "victim", "--server", url, stdin="only for this lab\n")
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(self.put, sorted((DATA / "victim").iterdir())))
         common = most_common(self.victim)

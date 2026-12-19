@@ -57,6 +57,8 @@ impl Manifest {
 #[derive(Serialize, Deserialize, Default)]
 pub struct Commit {
     pub files: Vec<FileChange>,
+    /// Newly uploaded blobs. Blobs no commit ever names are cleaned up.
+    pub add: Vec<Id>,
     /// Blobs that only replaced or deleted versions used.
     pub delete: Vec<Id>,
     /// New Mitra entries of all files together, sorted by address.
@@ -69,6 +71,8 @@ pub struct Commit {
 #[derive(Serialize, Deserialize)]
 pub struct FileChange {
     pub file: Id,
+    /// Keyed hash of the file name. The server allows one file per name.
+    pub name: [u8; 32],
     /// Version being replaced; 0 for a new file.
     pub expected_version: u64,
     /// None deletes the file.

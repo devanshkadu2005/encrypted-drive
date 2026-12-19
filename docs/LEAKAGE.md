@@ -9,6 +9,8 @@ Design-time list. Each row gets a measured number or a test when its milestone l
 | File structure | Which blobs make up a version, and version numbers |
 | Manifest size, rounded | Padded to a power of two (minimum 4 KiB). Grows with the number of chunks and the length of the name |
 | Index size | One entry per keyword per add or delete. It never shrinks, because v1 has no clean-up |
+| Accounts | User names, when each device logged in, and which data belongs to whom |
+| Reused file names | A name that is deleted and created again gets the same tag |
 | Sharing graph | Members of each space, when each joined or was revoked, number of epochs |
 
 ## To the server: on upload, edit and delete
@@ -17,6 +19,7 @@ Design-time list. Each row gets a measured number or a test when its milestone l
 | Keywords per upload | Number of index entries sent. Files uploaded together (up to 1,000) are mixed, so only a file uploaded alone shows its own count |
 | Keywords changed per edit or delete | Total number of changes. Adds and deletes look the same |
 | Vocabulary size, rounded | The counter table is padded to a power of two |
+| New blobs | Which blobs belong to which upload |
 | Changed chunk positions | An edit re-uploads only the changed chunks |
 | Timing | When each upload, download, edit and delete happens |
 
@@ -27,6 +30,12 @@ Design-time list. Each row gets a measured number or a test when its milestone l
 | Search pattern | Whether a search repeats an earlier one |
 | Access pattern | Which files the client then downloads. The search itself does not reveal them |
 | Update history | Timestamps of every past add and delete of the searched keyword: Updates(w) in Mitra's Theorem 3.1 |
+
+## Passwords
+- Someone who copies the server's data can test password guesses offline, at one Argon2id run each (64 MiB, 3 passes). A right guess opens everything.
+- Changing the password doesn't change the space key. A copy of the server's data from before the change still opens with the old password.
+- While sign-up is open, anyone can find out whether a user name is taken. A login attempt doesn't reveal it.
+- Ten failed logins lock a user name for up to 15 minutes, so a stranger can keep someone from logging in. Devices already logged in keep working.
 
 ## Naive search (only with `--naive-index`)
 Each word always becomes the same token, so the server can also tell:
