@@ -10,3 +10,7 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Encryption is far too slow to test without optimisation.
+[profile.dev.package."*"]
+opt-level = 3
