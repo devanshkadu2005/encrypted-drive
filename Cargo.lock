@@ -404,6 +404,7 @@ dependencies = [
  "hex",
  "postcard",
  "rusqlite",
+ "serde",
  "tempfile",
  "tokio",
 ]
