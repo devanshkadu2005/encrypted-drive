@@ -2,6 +2,7 @@
 the emails the attacker wrote, and the outside knowledge named in each docstring."""
 
 import random
+from collections import Counter
 
 WORDS_PER_LINE = 12
 
@@ -34,30 +35,102 @@ def as_email(words):
     ).encode()
 
 
-def entries_per_file(db):
-    return dict(db.execute("SELECT file, count(*) FROM naive_index GROUP BY file"))
+class NaiveView:
+    """What the server sees under the naive scheme: which token belongs to which file."""
+
+    name = "naive"
+
+    def __init__(self, db):
+        self.db = db
+
+    def rows(self):
+        """(entry, group): a group is the smallest set of entries the server can tell apart."""
+        return self.db.execute("SELECT token, file FROM naive_index").fetchall()
+
+    def searches(self):
+        """Every search so far, as the list of entries it asked for."""
+        rows = self.db.execute("SELECT token FROM seen_naive_searches ORDER BY seq")
+        return [[token] for (token,) in rows]
+
+    def entries(self):
+        return [entry for entry, _ in self.rows()]
+
+    def groups(self):
+        return Counter(group for _, group in self.rows())
 
 
-def find_injected(db, before, word_counts):
-    """Match each injected email to its encrypted file: it arrived after the emails were sent,
-    and has the right number of index entries. `before` is entries_per_file at sending time."""
-    found = []
-    for n in word_counts:
-        files = [f for f, count in entries_per_file(db).items() if count == n and f not in before]
-        if len(files) != 1:
-            raise RuntimeError(f"{len(files)} new files have {n} words; use another seed")
-        found.append(files[0])
+class MitraView(NaiveView):
+    """Under Mitra: which address arrived in which upload. Files are not visible."""
+
+    name = "mitra"
+
+    def rows(self):
+        return self.db.execute("SELECT address, upload FROM seen_entries").fetchall()
+
+    def searches(self):
+        searches = {}
+        for search, address in self.db.execute("SELECT search, address FROM seen_lookups ORDER BY seq"):
+            searches.setdefault(search, []).append(address)
+        return list(searches.values())
+
+
+def find_injected(view, before, sizes):
+    """Find the group each injected email became: it arrived after the emails were sent, and
+    has the right number of entries. `before` is view.groups() at sending time."""
+    found, groups = [], view.groups()
+    for size in sizes:
+        matches = [g for g, n in groups.items() if n == size and g not in before]
+        if len(matches) != 1:
+            raise RuntimeError(f"{len(matches)} new groups have {size} entries; use another seed")
+        found.append(matches[0])
     return found
 
 
-def recover_by_injection(db, injected, code_to_word, tokens):
-    """Read each token's code off the injected files. None if the word was not planted."""
-    bit = {file: 1 << i for i, file in enumerate(injected)}
+def recover_by_injection(view, injected, code_to_word, searches):
+    """Read each search's code off the injected groups. None if it matches no planted word."""
+    bit = {group: 1 << i for i, group in enumerate(injected)}
     codes = {}
-    for token, file in db.execute("SELECT token, file FROM naive_index"):
-        if file in bit:
-            codes[token] = codes.get(token, 0) | bit[file]
-    return [code_to_word.get(codes.get(token)) for token in tokens]
+    for entry, group in view.rows():
+        if group in bit:
+            codes[entry] = codes.get(entry, 0) | bit[group]
+    out = []
+    for entries in searches:
+        code = 0
+        for entry in entries:
+            code |= codes.get(entry, 0)
+        out.append(code_to_word.get(code))
+    return out
+
+
+def recover_by_upload_counts(view, searches, uploads, vocabulary):
+    """Count attack on Mitra, where the server cannot tell files apart but still sees how many
+    entries of each upload a search asks for. Assumes the attacker has every email and knows
+    which were uploaded together.
+
+    uploads: for each upload, the list of its emails' words.
+    """
+    group_of = {}
+    for i, mails in enumerate(uploads):
+        size = sum(map(len, mails))
+        matches = [g for g, n in view.groups().items() if n == size]
+        if len(matches) != 1:
+            raise RuntimeError(f"{len(matches)} uploads have {size} entries")
+        group_of[matches[0]] = i
+    known = {w: [0] * len(uploads) for w in vocabulary}
+    for i, mails in enumerate(uploads):
+        for word in (w for mail in mails for w in mail if w in known):
+            known[word][i] += 1
+    words = {}
+    for word, counts in known.items():
+        words.setdefault(tuple(counts), []).append(word)
+
+    upload_of = {entry: group_of.get(group) for entry, group in view.rows()}
+    out = []
+    for entries in searches:
+        counts = Counter(upload_of[e] for e in entries)
+        fits = words.get(tuple(counts[i] for i in range(len(uploads))), [])
+        out.append(fits[0] if len(fits) == 1 else None)
+    return out
 
 
 def recover_by_count(results, known):

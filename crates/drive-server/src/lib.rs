@@ -17,18 +17,19 @@ use axum::{
 };
 use drive_core::{
     crypto::MAX_SEALED_CHUNK,
-    manifest::{Commit, Id, StoredManifest},
+    manifest::{Commit, Id, StoredCounters, StoredManifest},
+    mitra::{Address, Value},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
-/// Enough for the manifest of a file of about 600 GB.
-const MAX_COMMIT: usize = 64 * 1024 * 1024;
+/// Enough for a full batch of changes, or the manifest of a file of about 600 GB.
+const MAX_BODY: usize = 64 * 1024 * 1024;
 
 struct Store {
     // ponytail: one lock around one connection; use a pool if requests queue up.
     db: Mutex<Connection>,
     blobs: PathBuf,
-    /// Keep a record of every search, as a curious server would. For the attack lab.
+    /// Keep a record of what arrives, as a curious server would. For the attack lab.
     curious: bool,
 }
 
@@ -44,11 +45,23 @@ pub fn app(data: &Path, curious: bool) -> anyhow::Result<Router> {
          CREATE TABLE IF NOT EXISTS manifests (
              file BLOB PRIMARY KEY, version INTEGER NOT NULL, manifest BLOB NOT NULL
          ) STRICT;
+         CREATE TABLE IF NOT EXISTS mitra_index (
+             address BLOB PRIMARY KEY, value BLOB NOT NULL
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS counters (
+             id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, sealed BLOB NOT NULL
+         ) STRICT;
          CREATE TABLE IF NOT EXISTS naive_index (
              token BLOB NOT NULL, file BLOB NOT NULL, PRIMARY KEY (token, file)
          ) STRICT, WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS seen_searches (
+         CREATE TABLE IF NOT EXISTS seen_naive_searches (
              seq INTEGER PRIMARY KEY, token BLOB NOT NULL
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS seen_entries (
+             seq INTEGER PRIMARY KEY, upload INTEGER NOT NULL, address BLOB NOT NULL
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS seen_lookups (
+             seq INTEGER PRIMARY KEY, search INTEGER NOT NULL, address BLOB NOT NULL
          ) STRICT;",
     )?;
     let store = Arc::new(Store {
@@ -57,12 +70,14 @@ pub fn app(data: &Path, curious: bool) -> anyhow::Result<Router> {
         curious,
     });
     let chunks = put(put_chunk).layer(DefaultBodyLimit::max(MAX_SEALED_CHUNK));
-    let commits = post(commit).layer(DefaultBodyLimit::max(MAX_COMMIT));
     Ok(Router::new()
         .route("/chunks/{id}", chunks.get(get_chunk))
         .route("/manifests", get(list))
-        .route("/manifests/{file}", commits)
+        .route("/commit", post(commit))
+        .route("/counters", get(get_counters).post(claim_counters))
+        .route("/search", post(search))
         .route("/naive/{token}", get(naive_search))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(store))
 }
 
@@ -112,15 +127,40 @@ async fn naive_search(State(s): Shared, UrlPath(token): UrlPath<String>) -> Repl
     .await
 }
 
-async fn commit(State(s): Shared, UrlPath(file): UrlPath<String>, body: Bytes) -> Reply<()> {
-    let file = parse_hex(&file)?;
-    let c: Commit = postcard::from_bytes(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+async fn search(State(s): Shared, body: Bytes) -> Reply<Vec<u8>> {
+    let wanted: Vec<Address> = parse(&body)?;
     blocking(move || {
-        if !s.commit(&file, &c).map_err(internal)? {
+        let values = s.search(&wanted).map_err(internal)?;
+        postcard::to_stdvec(&values).map_err(internal)
+    })
+    .await
+}
+
+async fn get_counters(State(s): Shared) -> Reply<Vec<u8>> {
+    blocking(move || {
+        let counters = s.counters().map_err(internal)?;
+        postcard::to_stdvec(&counters).map_err(internal)
+    })
+    .await
+}
+
+async fn claim_counters(State(s): Shared, body: Bytes) -> Reply<()> {
+    let new: StoredCounters = parse(&body)?;
+    blocking(move || match s.claim_counters(&new).map_err(internal)? {
+        true => Ok(()),
+        false => Err(StatusCode::CONFLICT),
+    })
+    .await
+}
+
+async fn commit(State(s): Shared, body: Bytes) -> Reply<()> {
+    let c: Commit = parse(&body)?;
+    blocking(move || {
+        if !s.commit(&c).map_err(internal)? {
             return Err(StatusCode::CONFLICT);
         }
         for id in &c.delete {
-            // The new version is already saved. A failed delete only wastes space.
+            // The change is already saved. A failed delete only wastes space.
             let _ = fs::remove_file(s.blob(id));
         }
         Ok(())
@@ -149,47 +189,112 @@ impl Store {
     fn naive_search(&self, token: &[u8; 32]) -> rusqlite::Result<Vec<Id>> {
         let db = self.db.lock().unwrap();
         if self.curious {
-            db.execute("INSERT INTO seen_searches (token) VALUES (?1)", [token])?;
+            db.execute(
+                "INSERT INTO seen_naive_searches (token) VALUES (?1)",
+                [token],
+            )?;
         }
         db.prepare_cached("SELECT file FROM naive_index WHERE token = ?1")?
             .query_map([token], |r| r.get(0))?
             .collect()
     }
 
-    /// Returns false if the file is no longer at the version the client replaced.
-    fn commit(&self, file: &Id, c: &Commit) -> rusqlite::Result<bool> {
+    /// One answer per address, in order. None if nothing is stored there.
+    fn search(&self, wanted: &[Address]) -> rusqlite::Result<Vec<Option<Value>>> {
         let mut db = self.db.lock().unwrap();
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = tx
-            .query_row(
-                "SELECT version FROM manifests WHERE file = ?1",
-                [file],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        if current as u64 != c.expected_version {
-            return Ok(false);
+        if self.curious {
+            let tx = db.transaction()?;
+            let last = "SELECT coalesce(max(search), 0) FROM seen_lookups";
+            let last: i64 = tx.query_row(last, [], |r| r.get(0))?;
+            for address in wanted {
+                tx.prepare_cached("INSERT INTO seen_lookups (search, address) VALUES (?1, ?2)")?
+                    .execute((last + 1, address))?;
+            }
+            tx.commit()?;
         }
-        tx.execute(
-            "INSERT OR REPLACE INTO manifests (file, version, manifest) VALUES (?1, ?2, ?3)",
-            (file, current + 1, &c.manifest),
+        let mut query = db.prepare_cached("SELECT value FROM mitra_index WHERE address = ?1")?;
+        let answers = wanted.iter();
+        answers
+            .map(|a| query.query_row([a], |r| r.get(0)).optional())
+            .collect()
+    }
+
+    fn counters(&self) -> rusqlite::Result<StoredCounters> {
+        let db = self.db.lock().unwrap();
+        let row = db.query_row("SELECT version, sealed FROM counters", [], |r| {
+            Ok(StoredCounters {
+                version: r.get::<_, i64>(0)? as u64,
+                sealed: r.get(1)?,
+            })
+        });
+        Ok(row.optional()?.unwrap_or_default())
+    }
+
+    /// Returns false unless `new` directly follows the stored version.
+    fn claim_counters(&self, new: &StoredCounters) -> rusqlite::Result<bool> {
+        let changed = self.db.lock().unwrap().execute(
+            "INSERT INTO counters (id, version, sealed) SELECT 1, ?1, ?2
+             WHERE ?1 = 1 + coalesce((SELECT version FROM counters), 0)
+             ON CONFLICT (id) DO UPDATE SET version = excluded.version, sealed = excluded.sealed",
+            (new.version as i64, &new.sealed),
         )?;
-        {
-            let mut add =
-                tx.prepare_cached("INSERT INTO naive_index (token, file) VALUES (?1, ?2)")?;
-            for token in &c.naive_add {
-                add.execute((token, file))?;
+        Ok(changed == 1)
+    }
+
+    /// All or nothing. Returns false if a file is no longer at the version the client replaced.
+    fn commit(&self, c: &Commit) -> rusqlite::Result<bool> {
+        let mut db = self.db.lock().unwrap();
+        if self.curious {
+            // Before any check: a curious server also learns from uploads it rejects.
+            let tx = db.transaction()?;
+            let last = "SELECT coalesce(max(upload), 0) FROM seen_entries";
+            let last: i64 = tx.query_row(last, [], |r| r.get(0))?;
+            for (address, _) in &c.entries {
+                tx.prepare_cached("INSERT INTO seen_entries (upload, address) VALUES (?1, ?2)")?
+                    .execute((last + 1, address))?;
             }
-            let mut remove =
-                tx.prepare_cached("DELETE FROM naive_index WHERE token = ?1 AND file = ?2")?;
-            for token in &c.naive_remove {
-                remove.execute((token, file))?;
+            tx.commit()?;
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for change in &c.files {
+            let current = tx
+                .prepare_cached("SELECT version FROM manifests WHERE file = ?1")?
+                .query_row([change.file], |r| r.get::<_, i64>(0))
+                .optional()?
+                .unwrap_or(0);
+            if current as u64 != change.expected_version {
+                return Ok(false);
             }
+            match &change.manifest {
+                Some(manifest) => tx
+                    .prepare_cached(
+                        "INSERT OR REPLACE INTO manifests (file, version, manifest)
+                         VALUES (?1, ?2, ?3)",
+                    )?
+                    .execute((change.file, current + 1, manifest))?,
+                None => tx.execute("DELETE FROM manifests WHERE file = ?1", [change.file])?,
+            };
+        }
+        for (address, value) in &c.entries {
+            // The primary key refuses a second entry at the same address.
+            tx.prepare_cached("INSERT INTO mitra_index (address, value) VALUES (?1, ?2)")?
+                .execute((address, value))?;
+        }
+        for (token, file) in &c.naive_add {
+            tx.prepare_cached("INSERT INTO naive_index (token, file) VALUES (?1, ?2)")?
+                .execute((token, file))?;
+        }
+        for (token, file) in &c.naive_remove {
+            tx.prepare_cached("DELETE FROM naive_index WHERE token = ?1 AND file = ?2")?
+                .execute((token, file))?;
         }
         tx.commit()?;
         Ok(true)
     }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Reply<T> {
+    postcard::from_bytes(body).map_err(|_| StatusCode::BAD_REQUEST)
 }
 
 /// Only hex of the exact length is accepted, so an ID can never point outside the blob folder.

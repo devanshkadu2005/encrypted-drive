@@ -32,6 +32,16 @@ impl SpaceKey {
         self.derive(b"encrypted-drive/v1/meta")
     }
 
+    /// Key for Mitra addresses and masks.
+    pub fn mitra_search(&self) -> Key {
+        self.derive(b"encrypted-drive/v1/mitra-search")
+    }
+
+    /// Key for looking words up in the counter table.
+    pub fn mitra_counters(&self) -> Key {
+        self.derive(b"encrypted-drive/v1/mitra-counters")
+    }
+
     /// Key for the naive search tokens.
     pub fn naive_search(&self) -> Key {
         self.derive(b"encrypted-drive/v1/naive-search")
@@ -110,10 +120,16 @@ mod tests {
     }
 
     #[test]
-    fn meta_key_is_not_the_space_key() {
+    fn every_purpose_has_its_own_key() {
         let space = SpaceKey(random());
-        assert_ne!(space.meta(), space.0);
-        assert_ne!(space.meta(), space.naive_search());
+        let keys = [
+            space.0,
+            space.meta(),
+            space.mitra_search(),
+            space.mitra_counters(),
+            space.naive_search(),
+        ];
+        assert_eq!(std::collections::BTreeSet::from(keys).len(), keys.len());
         assert_eq!(space.meta(), SpaceKey(space.0).meta());
     }
 }

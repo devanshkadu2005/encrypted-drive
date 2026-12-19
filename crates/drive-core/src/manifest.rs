@@ -3,7 +3,10 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{CHUNK, Key, open, pad, seal};
+use crate::{
+    crypto::{CHUNK, Key, open, pad, seal},
+    mitra::{Address, Value},
+};
 
 pub type Id = [u8; 16];
 
@@ -22,11 +25,13 @@ pub struct Manifest {
     pub chunks: Vec<ChunkRef>,
     /// Sorted words this version is indexed under. Empty if it is not searchable.
     pub keywords: Vec<String>,
+    /// The same for the naive index.
+    pub naive_keywords: Vec<String>,
 }
 
 /// Binds a manifest to its file and version, so the server can't swap them around.
 fn aad(file: &Id, version: u64) -> Vec<u8> {
-    [&b"manifest/v2"[..], file, &version.to_be_bytes()].concat()
+    [&b"manifest/v3"[..], file, &version.to_be_bytes()].concat()
 }
 
 impl Manifest {
@@ -48,17 +53,33 @@ impl Manifest {
     }
 }
 
-/// Body of `POST /manifests/{file}`: one new file version.
-#[derive(Serialize, Deserialize)]
+/// Body of `POST /commit`. The server applies all of it or none of it.
+#[derive(Serialize, Deserialize, Default)]
 pub struct Commit {
+    pub files: Vec<FileChange>,
+    /// Blobs that only replaced or deleted versions used.
+    pub delete: Vec<Id>,
+    /// New Mitra entries of all files together, sorted by address.
+    pub entries: Vec<(Address, Value)>,
+    /// Naive search tokens added and dropped.
+    pub naive_add: Vec<([u8; 32], Id)>,
+    pub naive_remove: Vec<([u8; 32], Id)>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct FileChange {
+    pub file: Id,
     /// Version being replaced; 0 for a new file.
     pub expected_version: u64,
-    pub manifest: Vec<u8>,
-    /// Blobs only the replaced version used.
-    pub delete: Vec<Id>,
-    /// Naive search tokens this version adds and drops.
-    pub naive_add: Vec<[u8; 32]>,
-    pub naive_remove: Vec<[u8; 32]>,
+    /// None deletes the file.
+    pub manifest: Option<Vec<u8>>,
+}
+
+/// The encrypted counter table. Version 0 means there is none yet.
+#[derive(Serialize, Deserialize, Default)]
+pub struct StoredCounters {
+    pub version: u64,
+    pub sealed: Vec<u8>,
 }
 
 /// One row of `GET /manifests`.
@@ -87,6 +108,7 @@ mod tests {
             size: 3,
             chunks: vec![chunk],
             keywords: vec!["pipeline".into()],
+            naive_keywords: vec![],
         };
         let sealed = m.seal(&meta, &file, 1).unwrap();
         assert_eq!(Manifest::open(&meta, &file, 1, &sealed).unwrap(), m);
