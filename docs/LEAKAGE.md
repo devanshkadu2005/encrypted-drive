@@ -27,12 +27,25 @@ Design-time list. Each row gets a measured number or a test when its milestone l
 | Access pattern | Which manifests and files the client then fetches |
 | Update history | Timestamps of every past add and delete of the searched keyword: Updates(w) in Mitra's Theorem 3.1 |
 
+## Naive search (only with `--naive-index`)
+Each word always becomes the same token, so the server can also tell:
+- which files share a word, without any search;
+- how many files each word is in, and which words appear together;
+- which files any search returns;
+- whether a new file contains a word searched earlier.
+
 ## To space members
 - Keywords of files deleted before they joined, and the order of adds and deletes, for every epoch they hold a key for.
 
 ## Attacks
-| Attack | Naive scheme (B) | Mitra (C) | Measured |
-|---|---|---|---|
-| Adaptive file injection, before the query repeats | expected to work | expected to fail | M3 |
-| Adaptive file injection, after the query repeats | expected to work | expected to work | M3 |
-| Non-adaptive file injection | expected to work | expected to work | M3 |
+Share of searches recovered. 5,000 sent Enron emails, 500 searches drawn by word frequency from the victim's 3,000 most common words, 12 planted emails. Setup: [attack-lab](../attack-lab/README.md).
+
+| Attack | Naive scheme (B) | Mitra (C) |
+|---|---|---|
+| Adaptive file injection, before the query repeats | **100%** (96% if the attacker guesses the words) | expected to fail; measured at M3 |
+| Adaptive file injection, after the query repeats | same as above | expected to work; measured at M3 |
+| Non-adaptive file injection | **100%** (96% if the attacker guesses the words) | expected to work; measured at M3 |
+| Words read from the index with no search at all | **74%** of entries (72% with guessed words) | expected to fail; measured at M3 |
+| Count, attacker already has every email | **100%** of distinct searches | not measured yet |
+
+Searches drawn by frequency favour common words, which are the easiest to guess.
