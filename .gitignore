@@ -1,0 +1,7 @@
+/target
+/attack-lab/data/
+/attack-lab/.venv/
+__pycache__/
+*.db
+*.sqlite*
+.env

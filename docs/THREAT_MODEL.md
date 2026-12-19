@@ -1,0 +1,36 @@
+# Threat model (v1)
+
+## What is protected
+File contents, file names, keywords and search queries. The server must never see them in plaintext.
+
+## Adversaries
+1. **The server, honest but curious.** It follows the protocol but records everything it stores and receives: blobs, encrypted manifests, the encrypted index, search tokens, results, timing, sizes. It may also hold outside knowledge, such as keyword frequencies or some known files.
+2. **A revoked member who also has the server's data.** Must not read or search anything added after the revocation.
+3. **An outside sender who injects content.** The owner imports mail written by others through the normal upload path, so an attacker can choose the text of some indexed files. The server may cooperate with the sender.
+
+## Trusted
+- The owner's device and any device they log in on.
+- Current members, with the space's whole index history, including the keywords of deleted files (see LEAKAGE.md).
+
+## Out of scope for v1
+- A malicious server: one that tampers, rolls back, drops entries or lies about results.
+- Query privacy over epochs from before a revocation, if the server and the revoked member collude. The revoked member already held those keys.
+- Files a revoked member could already read. Revocation protects new data only.
+- Compromised devices, keyloggers, weak passwords beyond what OPAQUE with Argon2 gives.
+- Hiding network metadata such as IP addresses and online times.
+
+## Goals
+| Goal | Mechanism | Tested at |
+|---|---|---|
+| Contents and names are unreadable to the server | XChaCha20-Poly1305 per chunk, encrypted manifests | M1 |
+| A new file can't be linked to past searches (forward privacy) | Mitra | M3 |
+| Deleted entries aren't revealed by later searches beyond Type-II leakage | Mitra | M3 |
+| The server never sees the password | OPAQUE with Argon2 | M4 |
+| A revoked member can't read new data, even with a full server dump | New space key per epoch | M5 |
+
+## Not goals
+Forward privacy does **not** stop these, and the README must say so:
+- Non-adaptive file injection.
+- Adaptive injection once a query repeats.
+
+Never claim "secure". Claim "these attacks fail, these succeed at X%, and this leaks".
