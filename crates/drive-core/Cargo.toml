@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+age = { version = "0.13", default-features = false }
 anyhow = "1.0.105"
 argon2 = "0.5"
 blake3 = "1.8.9"

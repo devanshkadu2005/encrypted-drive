@@ -15,14 +15,26 @@ use crate::{
     http::Http,
     manifest::{ChunkRef, Commit, FileChange, Id, Manifest, StoredCounters, StoredManifest},
     mitra::{self, Address, Op, Value},
+    space::Space,
 };
 
 /// A commit is sent once it holds this many files or manifest bytes.
 const BATCH_FILES: usize = 1000;
 const BATCH_BYTES: usize = 16 * 1024 * 1024;
 
+/// Reads one space, and writes to it if this account owns it.
 pub struct Client {
     http: Http,
+    /// Address of the space on the server.
+    root: String,
+    owner: String,
+    writable: bool,
+    /// Oldest first. Everything new goes into the last one.
+    epochs: Vec<Epoch>,
+}
+
+/// The keys of one epoch.
+struct Epoch {
     meta: Key,
     names: Key,
     naive: Key,
@@ -70,27 +82,42 @@ struct Batch {
 }
 
 impl Client {
-    pub fn new(account: &Account) -> Result<Self> {
-        let space = &account.space;
+    pub fn new(account: &Account, space: &Space) -> Result<Self> {
+        let epochs = space.keys.iter().map(|key| Epoch {
+            meta: key.meta(),
+            names: key.names(),
+            naive: key.naive_search(),
+            mitra: mitra::Keys::new(key),
+        });
         Ok(Self {
             http: Http::new(&account.server, Some(account.token))?,
-            meta: space.meta(),
-            names: space.names(),
-            naive: space.naive_search(),
-            mitra: mitra::Keys::new(space),
+            root: format!("/spaces/{}", hex::encode(space.id)),
+            owner: space.owner.clone(),
+            writable: space.members.is_some(),
+            epochs: epochs.collect(),
         })
     }
 
+    fn current(&self) -> &Epoch {
+        self.epochs.last().expect("a space has at least one key")
+    }
+
+    /// Keyed by the current epoch, or revoked members could test the names of new files.
     fn name_tag(&self, name: &str) -> [u8; 32] {
-        *blake3::keyed_hash(&self.names, name.as_bytes()).as_bytes()
+        *blake3::keyed_hash(&self.current().names, name.as_bytes()).as_bytes()
     }
 
     // ponytail: downloads all manifests each call; page or cache them once that is slow.
     pub fn list(&self) -> Result<Files> {
-        let body = self.http.get("/manifests", u64::MAX)?;
+        let path = format!("{}/manifests", self.root);
+        let body = self.http.get(&path, u64::MAX)?;
         let mut files = HashMap::new();
         for s in postcard::from_bytes::<Vec<StoredManifest>>(&body)? {
-            let manifest = Manifest::open(&self.meta, &s.file, s.version, &s.manifest)?;
+            let index = (s.epoch as usize).checked_sub(1);
+            let epoch = index
+                .and_then(|i| self.epochs.get(i))
+                .context("the space's keys have just changed; try again")?;
+            let manifest = Manifest::open(&epoch.meta, &s.file, s.version, &s.manifest)?;
             let file = RemoteFile {
                 id: s.file,
                 version: s.version,
@@ -108,6 +135,11 @@ impl Client {
         files: &mut Files,
         changes: impl IntoIterator<Item = Result<Change>>,
     ) -> Result<Summary> {
+        ensure!(
+            self.writable,
+            "only {} can change files in this space",
+            self.owner
+        );
         let mut summary = Summary::default();
         let mut batch = Batch::default();
         for change in changes {
@@ -190,7 +222,7 @@ impl Client {
         self.index(batch, id, old.map(|f| &f.manifest), Some(&manifest));
         let unused = reusable.into_values().flatten().map(|c| c.blob);
         batch.commit.delete.extend(unused);
-        let sealed = manifest.seal(&self.meta, &id, version)?;
+        let sealed = manifest.seal(&self.current().meta, &id, version)?;
         batch.bytes += sealed.len();
         batch.commit.files.push(FileChange {
             file: id,
@@ -234,7 +266,7 @@ impl Client {
             } else {
                 pad(&mut plain);
                 let (blob, key) = (random(), random());
-                let path = format!("/chunks/{}", hex::encode(blob));
+                let path = format!("{}/chunks/{}", self.root, hex::encode(blob));
                 self.http.put(&path, &seal(&key, &blob, &plain))?;
                 chunks.push(ChunkRef { hash, blob, key });
                 uploaded.push(blob);
@@ -261,9 +293,13 @@ impl Client {
         updates.extend(dropped.into_iter().map(|w| (w, id, Op::Delete)));
 
         let (added, dropped) = diff(|m| &m.naive_keywords);
-        let token = |w: String| (naive_token(&self.naive, &w), id);
-        batch.commit.naive_add.extend(added.into_iter().map(token));
-        let dropped = dropped.into_iter().map(token);
+        let token = |e: &Epoch, w: &String| (naive_token(&e.naive, w), id);
+        let added = added.iter().map(|w| token(self.current(), w));
+        batch.commit.naive_add.extend(added);
+        // The word may have been added in any epoch.
+        let dropped = dropped
+            .iter()
+            .flat_map(|w| self.epochs.iter().map(move |e| token(e, w)));
         batch.commit.naive_remove.extend(dropped);
     }
 
@@ -271,12 +307,14 @@ impl Client {
         if batch.after.is_empty() {
             return Ok(());
         }
+        batch.commit.epoch = self.epochs.len() as u64;
         batch.commit.entries = self.claim(&batch.updates)?;
         // Addresses look random, so sorting hides which entries belong to the same file.
         batch.commit.entries.sort_unstable();
+        let path = format!("{}/commit", self.root);
         ensure!(
             self.http
-                .post("/commit", &postcard::to_stdvec(&batch.commit)?)?,
+                .post(&path, &postcard::to_stdvec(&batch.commit)?)?,
             "a file was changed by another upload at the same time, so this batch was not \
              saved; try again"
         );
@@ -300,62 +338,80 @@ impl Client {
         if updates.is_empty() {
             return Ok(vec![]);
         }
+        let (epoch, mitra) = (self.epochs.len(), &self.current().mitra);
         for _ in 0..100 {
-            let (old_version, mut counters) = self.counters()?;
+            let (old_version, mut counters) = self.counters(epoch, mitra)?;
             let entries = updates
                 .iter()
                 .map(|(word, file, op)| {
-                    let n = counters.next(&self.mitra, word);
-                    self.mitra.encrypt(word, n, file, *op)
+                    let n = counters.next(mitra, word);
+                    mitra.encrypt(word, n, file, *op)
                 })
                 .collect();
             let version = old_version + 1;
             let claim = StoredCounters {
                 version,
-                sealed: self.mitra.seal_counters(&counters, version)?,
+                sealed: mitra.seal_counters(&counters, version)?,
             };
-            if self.http.post("/counters", &postcard::to_stdvec(&claim)?)? {
+            let path = format!("{}/counters/{epoch}", self.root);
+            if self.http.post(&path, &postcard::to_stdvec(&claim)?)? {
                 return Ok(entries);
             }
         }
         bail!("too many uploads at the same time; try again")
     }
 
-    fn counters(&self) -> Result<(u64, mitra::Counters)> {
-        let stored: StoredCounters = postcard::from_bytes(&self.http.get("/counters", u64::MAX)?)?;
+    fn counters(&self, epoch: usize, keys: &mitra::Keys) -> Result<(u64, mitra::Counters)> {
+        let path = format!("{}/counters/{epoch}", self.root);
+        let stored: StoredCounters = postcard::from_bytes(&self.http.get(&path, u64::MAX)?)?;
         let counters = match stored.version {
             0 => mitra::Counters::default(),
-            v => self.mitra.open_counters(v, &stored.sealed)?,
+            v => keys.open_counters(v, &stored.sealed)?,
         };
         Ok((stored.version, counters))
     }
 
     /// Names of the files containing each word, through Mitra.
     pub fn search(&self, files: &Files, words: &[String]) -> Result<Vec<Vec<String>>> {
-        let (_, counters) = self.counters()?;
+        // ponytail: old tables never change, so cache them if fetching one per epoch gets slow.
+        let epochs = (1..).zip(&self.epochs);
+        let counters = epochs.map(|(n, e)| Ok((&e.mitra, self.counters(n, &e.mitra)?.1)));
+        let counters: Vec<_> = counters.collect::<Result<_>>()?;
         let search = |word: &String| {
             let word = word.to_lowercase();
-            let count = counters.get(&self.mitra, &word);
-            if count == 0 {
+            let counts = counters.iter().map(|(keys, c)| (*keys, c.get(keys, &word)));
+            let counts: Vec<_> = counts.collect();
+            let wanted = counts.iter().flat_map(|(k, n)| k.addresses(&word, *n));
+            let wanted: Vec<Address> = wanted.collect();
+            if wanted.is_empty() {
                 return Ok(vec![]); // never indexed, so there is nothing to ask the server
             }
-            let wanted = postcard::to_stdvec(&self.mitra.addresses(&word, count))?;
-            let answers = self.http.ask("/search", &wanted)?;
+            let path = format!("{}/search", self.root);
+            let answers = self.http.ask(&path, &postcard::to_stdvec(&wanted)?)?;
             let answers: Vec<Option<Value>> = postcard::from_bytes(&answers)?;
-            ensure!(answers.len() == count as usize, "wrong number of answers");
-            Ok(names(files, &self.mitra.resolve(&word, &answers)?))
+            ensure!(answers.len() == wanted.len(), "wrong number of answers");
+            let (mut rest, mut live) = (&answers[..], BTreeSet::new());
+            for (keys, count) in counts {
+                let (answers, later) = rest.split_at(count as usize);
+                keys.resolve(&word, answers, &mut live)?;
+                rest = later;
+            }
+            Ok(names(files, &live))
         };
         words.iter().map(search).collect()
     }
 
     /// The same for one word through the naive index.
     pub fn naive_search(&self, files: &Files, word: &str) -> Result<Vec<String>> {
-        let token = naive_token(&self.naive, &word.to_lowercase());
-        let body = self
-            .http
-            .get(&format!("/naive/{}", hex::encode(token)), u64::MAX)?;
-        let hits: Vec<Id> = postcard::from_bytes(&body)?;
-        Ok(names(files, &hits.into_iter().collect()))
+        let mut hits = BTreeSet::new();
+        for epoch in &self.epochs {
+            let token = hex::encode(naive_token(&epoch.naive, &word.to_lowercase()));
+            let body = self
+                .http
+                .get(&format!("{}/naive/{token}", self.root), u64::MAX)?;
+            hits.extend(postcard::from_bytes::<Vec<Id>>(&body)?);
+        }
+        Ok(names(files, &hits))
     }
 
     /// Download into a new file at `out`. Never overwrites, and leaves nothing on failure.
@@ -372,7 +428,7 @@ impl Client {
     fn write_chunks(&self, manifest: &Manifest, output: &mut File) -> Result<()> {
         let mut left = manifest.size;
         for c in &manifest.chunks {
-            let path = format!("/chunks/{}", hex::encode(c.blob));
+            let path = format!("{}/chunks/{}", self.root, hex::encode(c.blob));
             let sealed = self.http.get(&path, MAX_SEALED_CHUNK as u64)?;
             let plain = open(&c.key, &c.blob, &sealed)?;
             let len = left.min(CHUNK as u64);

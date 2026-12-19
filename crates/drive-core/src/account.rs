@@ -1,7 +1,7 @@
 //! Accounts: OPAQUE login (RFC 9807) and the encrypted keystore that a new device restores.
 //!
 //! password --OPAQUE--> export key (never leaves the device) --HKDF--> account key, which
-//! encrypts the keystore. The server stores the keystore and can't open it. Someone who steals
+//! encrypts the keystore. Its secrets open the keys of each space (see `space.rs`). The server stores the keystore and can't open it. Someone who steals
 //! the server's data can test password guesses offline, at the price of one Argon2id run each.
 
 use anyhow::{Result, anyhow, ensure};
@@ -15,9 +15,10 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    crypto::{Key, SpaceKey, derive, open, random, seal},
+    crypto::{Key, derive, open, seal},
     http::Http,
     manifest::Id,
+    space::{Keystore, MAIN},
 };
 
 pub struct Suite;
@@ -84,6 +85,8 @@ pub struct Registration {
     pub credential: Id,
     pub record: Vec<u8>,
     pub keystore: Vec<u8>,
+    /// For others to share spaces with this user. A password change doesn't change it.
+    pub public: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,15 +101,14 @@ pub struct Account {
     pub server: String,
     pub user: String,
     pub token: Key,
-    pub space: SpaceKey,
+    pub keystore: Keystore,
 }
 
-/// Create an account with a fresh space key, and log in.
+/// Create an account with fresh keys, and log in.
 pub fn register(server: &str, user: &str, password: &str) -> Result<Account> {
     ensure!(valid_user(user), "a user name is 1 to 64 of: a-z 0-9 . _ -");
     let http = Http::new(server, None)?;
-    let space = SpaceKey(random());
-    let new = new_password(&http, "/register/start", user, password, &space)?;
+    let new = new_password(&http, "/register/start", user, password, &Keystore::new())?;
     ensure!(
         http.post("/register/finish", &postcard::to_stdvec(&new)?)?,
         "that user name is taken"
@@ -139,21 +141,24 @@ pub fn login(server: &str, user: &str, password: &str) -> Result<Account> {
         &keystore_aad(user),
         &sealed,
     )?;
-    Ok(Account {
+    let account = Account {
         server: server.into(),
         user: user.into(),
         token: session_token(&finish.session_key),
-        space: postcard::from_bytes(&keystore)?,
-    })
+        keystore: postcard::from_bytes(&keystore)?,
+    };
+    // Does nothing except at the first login, or the next one if that was cut off.
+    account.create_space(MAIN)?;
+    Ok(account)
 }
 
 impl Account {
-    /// Change the password and log every other device out. The space key stays the same.
+    /// Change the password and log every other device out. The keystore stays the same.
     pub fn change_password(&self, old: &str, new: &str) -> Result<Account> {
         // The server wants a session from the last few minutes, so a stolen one is not enough.
         let fresh = login(&self.server, &self.user, old)?;
         let http = Http::new(&self.server, Some(fresh.token))?;
-        let new_record = new_password(&http, "/password/start", &self.user, new, &fresh.space)?;
+        let new_record = new_password(&http, "/password/start", &self.user, new, &fresh.keystore)?;
         ask::<()>(&http, "/password/finish", &new_record)?;
         login(&self.server, &self.user, new)
     }
@@ -169,7 +174,7 @@ fn new_password(
     path: &str,
     user: &str,
     password: &str,
-    space: &SpaceKey,
+    keystore: &Keystore,
 ) -> Result<Registration> {
     ensure!(
         password.chars().count() >= MIN_PASSWORD,
@@ -189,7 +194,7 @@ fn new_password(
         .state
         .finish(&mut OsRng, password.as_bytes(), response, parameters)
         .map_err(failed)?;
-    let keystore = postcard::to_stdvec(space)?;
+    let plain = postcard::to_stdvec(keystore)?;
     Ok(Registration {
         user: user.into(),
         credential: answer.id,
@@ -197,8 +202,9 @@ fn new_password(
         keystore: seal(
             &account_key(&finish.export_key),
             &keystore_aad(user),
-            &keystore,
+            &plain,
         ),
+        public: keystore.public()?,
     })
 }
 
@@ -207,10 +213,14 @@ fn account_key(export_key: &[u8]) -> Key {
 }
 
 fn keystore_aad(user: &str) -> Vec<u8> {
-    [b"keystore/v1/", user.as_bytes()].concat()
+    [b"keystore/v2/", user.as_bytes()].concat()
 }
 
-fn ask<T: DeserializeOwned>(http: &Http, path: &str, message: &impl Serialize) -> Result<T> {
+pub(crate) fn ask<T: DeserializeOwned>(
+    http: &Http,
+    path: &str,
+    message: &impl Serialize,
+) -> Result<T> {
     let answer = http.ask(path, &postcard::to_stdvec(message)?)?;
     Ok(postcard::from_bytes(&answer)?)
 }

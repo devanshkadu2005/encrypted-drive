@@ -11,7 +11,8 @@ Design-time list. Each row gets a measured number or a test when its milestone l
 | Index size | One entry per keyword per add or delete. It never shrinks, because v1 has no clean-up |
 | Accounts | User names, when each device logged in, and which data belongs to whom |
 | Reused file names | A name that is deleted and created again gets the same tag |
-| Sharing graph | Members of each space, when each joined or was revoked, number of epochs |
+| Sharing graph | Who owns each space, its members, when each joined or was revoked, number of epochs |
+| Epoch of each file version | Whether a file was last changed before or after each revocation |
 
 ## To the server: on upload, edit and delete
 | Leak | Detail |
@@ -26,7 +27,7 @@ Design-time list. Each row gets a measured number or a test when its milestone l
 ## To the server: on search
 | Leak | Detail |
 |---|---|
-| Entries per keyword | Number of addresses requested, and how many came from each upload |
+| Entries per keyword | Number of addresses requested, and how many came from each upload and epoch |
 | Search pattern | Whether a search repeats an earlier one |
 | Access pattern | Which files the client then downloads. The search itself does not reveal them |
 | Update history | Timestamps of every past add and delete of the searched keyword: Updates(w) in Mitra's Theorem 3.1 |
@@ -46,6 +47,15 @@ Each word always becomes the same token, so the server can also tell:
 
 ## To space members
 - Keywords of files deleted before they joined, and the order of adds and deletes, for every epoch they hold a key for.
+
+## To a revoked member
+- Everything they could read before, for as long as they kept a copy or can get one from the server's data. Revoking protects new data only.
+- **With the server's stored data:** nothing added after the revocation. The test gives a revoked member the whole database and every blob.
+- **Working with the server while it records searches:** more. Old files stay in the old index, so a later search for a word that is also there sends old and new addresses together. The old key turns the old addresses back into the word. The server then also knows which new entries contain that word. Words never searched again stay hidden. A test shows this leak. Closing it means rebuilding the index on every revocation.
+- An upload already being sent at the moment of the revocation can still use the old key. The server refuses to store it, but a server that records everything has seen it.
+
+## To other users
+- Any logged-in user can check whether a user name exists, and can share a space with anyone without asking them.
 
 ## Attacks
 Share of searches the server works out. 5,000 sent Enron emails, 500 searches drawn by word frequency from the victim's 3,000 most common words, 12 planted emails. Setup: [attack-lab](../attack-lab/README.md).

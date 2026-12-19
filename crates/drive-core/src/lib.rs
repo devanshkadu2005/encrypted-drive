@@ -7,3 +7,4 @@ mod http;
 pub mod keywords;
 pub mod manifest;
 pub mod mitra;
+pub mod space;
