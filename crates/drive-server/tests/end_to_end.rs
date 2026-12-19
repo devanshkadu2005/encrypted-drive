@@ -4,42 +4,114 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicI64, Ordering::SeqCst},
+    },
+    time::{Duration, SystemTime},
 };
 
+use axum::{extract::Request, http::StatusCode, middleware, response::IntoResponse};
 use drive_core::{
+    account::{self, Account, Hello},
     client::{Change, Client, Files, Summary},
-    crypto::{CHUNK, Key, SpaceKey, random},
+    crypto::{CHUNK, SpaceKey, random},
     keywords,
+    manifest::Commit,
 };
+use drive_server::Options;
 use tempfile::TempDir;
+
+const PASSWORD: &str = "correct horse battery";
 
 struct Setup {
     dir: TempDir,
-    url: String,
-    key: Key,
+    account: Account,
+    crash: Arc<Crash>,
     _server: tokio::runtime::Runtime,
+}
+
+/// Makes one request fail, as if the client had died around it.
+#[derive(Default)]
+struct Crash {
+    /// How many more requests succeed first. Negative: no crash.
+    after_requests: AtomicI64,
+    /// The server still does the work, and only the answer is lost.
+    answer_lost: AtomicBool,
+}
+
+fn start(data: &Path, options: Options, crash: &Arc<Crash>) -> (String, tokio::runtime::Runtime) {
+    let crash = crash.clone();
+    let layer = middleware::from_fn(move |request: Request, next: middleware::Next| {
+        let dies = crash.after_requests.fetch_sub(1, SeqCst) == 0;
+        let answer_lost = crash.answer_lost.load(SeqCst);
+        async move {
+            if dies && !answer_lost {
+                return StatusCode::IM_A_TEAPOT.into_response();
+            }
+            let response = next.run(request).await;
+            match dies {
+                true => StatusCode::IM_A_TEAPOT.into_response(),
+                false => response,
+            }
+        }
+    });
+    let app = drive_server::app(data, options).unwrap().layer(layer);
+    let server = tokio::runtime::Runtime::new().unwrap();
+    let listener = server
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    server.spawn(async { axum::serve(listener, app).await });
+    (url, server)
 }
 
 impl Setup {
     fn new() -> Self {
         let dir = TempDir::new().unwrap();
-        let server = tokio::runtime::Runtime::new().unwrap();
-        let app = drive_server::app(&dir.path().join("server"), true).unwrap();
-        let listener = server
-            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-            .unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        server.spawn(async { axum::serve(listener, app).await });
+        let crash = Arc::new(Crash::default());
+        crash.after_requests.store(-1, SeqCst);
+        let options = Options {
+            allow_signup: true,
+            curious: true,
+        };
+        let (url, server) = start(&dir.path().join("server"), options, &crash);
         Self {
             dir,
-            url,
-            key: random(),
+            account: account::register(&url, "owner", PASSWORD).unwrap(),
+            crash,
             _server: server,
         }
     }
 
+    /// Stop the server and start it on the same data, with sign-up closed.
+    fn restart(mut self) -> Self {
+        let (url, server) = start(&self.path("server"), Options::default(), &self.crash);
+        self._server = server;
+        self.account.server = url;
+        self
+    }
+
     fn client(&self) -> Client {
-        Client::new(&self.url, &SpaceKey(self.key))
+        Client::new(&self.account).unwrap()
+    }
+
+    fn db(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.path("server/drive.db")).unwrap()
+    }
+
+    /// A raw request, for what the real client would never send.
+    fn status(&self, method: &str, path: &str, token: Option<[u8; 32]>, body: &[u8]) -> u16 {
+        let token = token.map_or(String::new(), hex::encode);
+        let request = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", self.account.server))
+            .header("Authorization", format!("Bearer {token}"));
+        match ureq::run(request.body(body).unwrap()) {
+            Ok(response) => response.status().as_u16(),
+            Err(ureq::Error::StatusCode(code)) => code,
+            Err(e) => panic!("{e}"),
+        }
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -85,7 +157,7 @@ impl Setup {
 
     /// Addresses the server saw, in order: in uploads, accepted or not, or in searches.
     fn seen(&self, table: &str) -> Vec<[u8; 32]> {
-        let db = rusqlite::Connection::open(self.path("server/drive.db")).unwrap();
+        let db = self.db();
         let sql = format!("SELECT address FROM {table} ORDER BY seq");
         let mut query = db.prepare(&sql).unwrap();
         let rows = query.query_map([], |r| r.get(0)).unwrap();
@@ -183,7 +255,7 @@ fn server_stores_no_plaintext_and_only_padded_sizes() {
     assert!(stored.len() >= 2);
     for path in stored {
         let bytes = fs::read(&path).unwrap();
-        for needle in [&secret[..], b"secret-name", b"pipeline", &s.key] {
+        for needle in [&secret[..], b"secret-name", b"pipeline", &s.account.space.0] {
             let found = bytes.windows(needle.len()).any(|w| w == needle);
             assert!(!found, "plaintext in {path:?}");
         }
@@ -213,7 +285,9 @@ fn tampering_is_detected_and_leaves_no_output() {
 fn wrong_key_reads_nothing() {
     let s = Setup::new();
     s.put("f", b"hello");
-    assert!(Client::new(&s.url, &SpaceKey(random())).list().is_err());
+    let mut account = s.account.clone();
+    account.space = SpaceKey(random());
+    assert!(Client::new(&account).unwrap().list().is_err());
 }
 
 #[test]
@@ -399,4 +473,320 @@ fn new_entries_cannot_be_linked_to_earlier_searches() {
     assert!(!asked.contains(&added));
     s.search("gas"); // only repeating the search links them
     assert!(s.seen("seen_lookups").contains(&added));
+}
+
+/// Crash at a random point of an upload, then look at the drive from a fresh client: the
+/// upload happened completely or not at all, search agrees, and every file downloads.
+fn crashing_history(seed: u64, steps: usize) {
+    let s = Setup::new();
+    let mut rng = Rng(seed);
+    let mut plain: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    let (mut lost, mut saved_unseen) = (0, 0);
+    let all = WORDS.map(String::from);
+    for step in 0..steps {
+        let client = s.client();
+        let mut files = client.list().unwrap();
+        let mut after = plain.clone();
+        let mut changes = BTreeMap::new();
+        for _ in 0..=rng.below(3) {
+            let name = format!("file{}", rng.below(6));
+            if plain.contains_key(&name) && rng.below(3) == 0 {
+                after.remove(&name);
+                changes.insert(name.clone(), Ok(Change::Remove { name }));
+            } else {
+                let words: BTreeSet<_> = WORDS.into_iter().filter(|_| rng.below(3) == 0).collect();
+                let text = Vec::from_iter(words.iter().copied()).join(" ");
+                // The step keeps the content new, so every upload has something to commit.
+                let data = format!("{step} {text}");
+                let put = s.change(&name, data.as_bytes(), &text, false);
+                changes.insert(name.clone(), put);
+                after.insert(name, words);
+            }
+        }
+        s.crash.answer_lost.store(rng.below(2) == 0, SeqCst);
+        s.crash.after_requests.store(rng.below(7) as i64, SeqCst);
+        let crashed = client.apply(&mut files, changes.into_values()).is_err();
+        s.crash.after_requests.store(-1, SeqCst);
+
+        let reader = s.client();
+        let files = reader.list().unwrap();
+        let stored: i64 = s
+            .db()
+            .query_row("SELECT count(*) FROM manifests", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored as usize, files.len(), "a file is stored twice");
+        let now: BTreeMap<_, BTreeSet<_>> = files
+            .iter()
+            .map(|(name, f)| (name.clone(), f.manifest.keywords.iter().cloned().collect()))
+            .collect();
+        let same = |plain: &BTreeMap<String, BTreeSet<&str>>| {
+            let owned = |words: &BTreeSet<&str>| words.iter().map(|w| w.to_string()).collect();
+            now == plain.iter().map(|(n, w)| (n.clone(), owned(w))).collect()
+        };
+        match (crashed, same(&after)) {
+            (true, true) => saved_unseen += 1,
+            (true, false) => {
+                assert!(same(&plain), "seed {seed}, step {step}: half an upload");
+                lost += 1;
+                after = plain;
+            }
+            (false, saved) => assert!(saved, "seed {seed}, step {step}"),
+        }
+        plain = after;
+        let found = reader.search(&files, &all).unwrap();
+        for (word, found) in WORDS.iter().zip(found) {
+            let has = |(_, words): &(&String, &BTreeSet<&str>)| words.contains(word);
+            let want: Vec<_> = plain.iter().filter(has).map(|(n, _)| n.clone()).collect();
+            assert_eq!(found, want, "seed {seed}, step {step}, word {word}");
+        }
+        for name in plain.keys() {
+            s.get(name).unwrap();
+        }
+    }
+    assert!(
+        lost > 0 && saved_unseen > 0,
+        "seed {seed} tested too little"
+    );
+    let seen = s.seen("seen_entries");
+    assert_eq!(
+        BTreeSet::from_iter(&seen).len(),
+        seen.len(),
+        "address reused"
+    );
+}
+
+#[test]
+fn a_crash_never_leaves_half_an_upload() {
+    std::thread::scope(|scope| {
+        for seed in 1..=6 {
+            scope.spawn(move || crashing_history(seed, 40));
+        }
+    });
+}
+
+#[test]
+fn two_devices_cannot_create_the_same_file_name() {
+    let s = Setup::new();
+    let (a, b) = (s.client(), s.client());
+    let (mut files_a, mut files_b) = (a.list().unwrap(), b.list().unwrap());
+    a.apply(&mut files_a, [s.change("f", b"a", "gas", false)])
+        .unwrap();
+    assert!(
+        b.apply(&mut files_b, [s.change("f", b"b", "oil", false)])
+            .is_err()
+    );
+    assert_eq!(s.get("f").unwrap(), b"a");
+    assert_eq!(s.search("gas"), ["f"]);
+    assert!(s.search("oil").is_empty());
+}
+
+#[test]
+fn a_new_device_needs_only_the_password() {
+    let mut s = Setup::new();
+    s.put_indexed("a", b"hello", "gas pipeline");
+    let url = s.account.server.clone();
+    for (user, password) in [("owner", "wrong horse battery"), ("nobody", PASSWORD)] {
+        let error = account::login(&url, user, password).err().unwrap();
+        assert_eq!(error.to_string(), "wrong user name or password");
+    }
+    let first = s.account.clone();
+    s.account = account::login(&url, "owner", PASSWORD).unwrap();
+    assert_ne!(s.account.token, first.token);
+    assert_eq!(s.search("pipeline"), ["a"]);
+    assert_eq!(s.get("a").unwrap(), b"hello");
+    s.put_indexed("b", b"2", "gas"); // and it can write what the first device then finds
+    s.account.logout().unwrap();
+    assert!(s.client().list().is_err());
+    s.account = first;
+    assert_eq!(s.search("gas"), ["a", "b"]);
+}
+
+#[test]
+fn changing_the_password_keeps_the_files_and_ends_other_logins() {
+    let mut s = Setup::new();
+    s.put_indexed("a", b"hello", "gas");
+    let other = account::login(&s.account.server, "owner", PASSWORD).unwrap();
+    let new = "a completely new one";
+    assert!(s.account.change_password("not the old one", new).is_err());
+    assert!(s.account.change_password(PASSWORD, "short").is_err());
+    assert!(Client::new(&other).unwrap().list().is_ok());
+
+    let changed = s.account.change_password(PASSWORD, new).unwrap();
+    for old in [&s.account, &other] {
+        assert!(Client::new(old).unwrap().list().is_err());
+    }
+    assert!(account::login(&s.account.server, "owner", PASSWORD).is_err());
+    s.account = changed;
+    assert_eq!(s.search("gas"), ["a"]);
+    s.account = account::login(&s.account.server, "owner", new).unwrap();
+    assert_eq!(s.get("a").unwrap(), b"hello");
+}
+
+#[test]
+fn old_sessions_expire_and_cannot_change_the_password() {
+    let s = Setup::new();
+    let age = |seconds: i64| {
+        let sql = "UPDATE sessions SET created = unixepoch() - ?1";
+        s.db().execute(sql, [seconds]).unwrap();
+    };
+    let token = Some(s.account.token);
+    for path in ["/password/start", "/password/finish"] {
+        age(0);
+        assert_eq!(s.status("POST", path, token, b"junk"), 400);
+        age(10 * 60);
+        assert_eq!(s.status("POST", path, token, b"junk"), 403);
+    }
+    age(29 * 24 * 3600);
+    assert_eq!(s.status("GET", "/manifests", token, b""), 200);
+    age(31 * 24 * 3600);
+    assert_eq!(s.status("GET", "/manifests", token, b""), 401);
+}
+
+#[test]
+fn guessing_passwords_is_limited() {
+    let s = Setup::new();
+    let url = &s.account.server;
+    for user in ["owner", "nobody"] {
+        for i in 0..11 {
+            // Only start each login, as a guesser would: that already tells right from wrong.
+            let start =
+                opaque_ke::ClientLogin::<account::Suite>::start(&mut rand::rngs::OsRng, b"x");
+            let hello = Hello {
+                user: user.into(),
+                message: start.unwrap().message.serialize().to_vec(),
+            };
+            let body = postcard::to_stdvec(&hello).unwrap();
+            let want = if i < 10 { 200 } else { 429 };
+            assert_eq!(s.status("POST", "/login/start", None, &body), want);
+        }
+    }
+    let error = account::login(url, "owner", PASSWORD).err().unwrap();
+    assert!(error.to_string().contains("too many"), "{error}");
+    // Registration must not be a way around the limit.
+    let hello = Hello {
+        user: "owner".into(),
+        message: vec![0; 32],
+    };
+    let body = postcard::to_stdvec(&hello).unwrap();
+    assert_eq!(s.status("POST", "/register/start", None, &body), 409);
+    assert!(s.client().list().is_ok(), "logged-in devices keep working");
+}
+
+#[test]
+fn every_data_route_needs_a_login() {
+    let s = Setup::new();
+    let id = hex::encode([0; 16]);
+    for (method, path) in [
+        ("PUT", format!("/chunks/{id}")),
+        ("GET", format!("/chunks/{id}")),
+        ("GET", "/manifests".into()),
+        ("POST", "/commit".into()),
+        ("GET", "/counters".into()),
+        ("POST", "/counters".into()),
+        ("POST", "/search".into()),
+        ("GET", format!("/naive/{id}{id}")),
+        ("POST", "/password/start".into()),
+        ("POST", "/password/finish".into()),
+        ("POST", "/logout".into()),
+    ] {
+        for token in [None, Some([7; 32])] {
+            assert_eq!(s.status(method, &path, token, b""), 401, "{method} {path}");
+        }
+    }
+    assert!(s.blobs().is_empty());
+}
+
+#[test]
+fn users_cannot_touch_each_other() {
+    let s = Setup::new();
+    s.put_indexed("a", b"hello", "gas");
+    let mallory = account::register(&s.account.server, "mallory", PASSWORD).unwrap();
+    let client = Client::new(&mallory).unwrap();
+    let mut files = client.list().unwrap();
+    assert!(files.is_empty());
+    // The same file name and words are fine, and stay separate.
+    client
+        .apply(&mut files, [s.change("a", b"mine", "gas", false)])
+        .unwrap();
+    assert_eq!(s.search("gas"), ["a"]);
+    assert_eq!(s.get("a").unwrap(), b"hello");
+
+    let owned = &s.client().list().unwrap()["a"];
+    let blob = owned.manifest.chunks[0].blob;
+    let path = format!("/chunks/{}", hex::encode(blob));
+    assert_eq!(s.status("GET", &path, Some(mallory.token), b""), 404);
+    assert_eq!(s.status("PUT", &path, Some(mallory.token), b"x"), 409);
+    let mut commit = Commit {
+        delete: vec![blob],
+        ..Commit::default()
+    };
+    let send = |c: &Commit| {
+        let body = postcard::to_stdvec(c).unwrap();
+        s.status("POST", "/commit", Some(mallory.token), &body)
+    };
+    assert_eq!(send(&commit), 200); // ignored, because the blob isn't Mallory's
+    commit.add = vec![blob];
+    assert_eq!(send(&commit), 410);
+    assert_eq!(s.get("a").unwrap(), b"hello");
+}
+
+#[test]
+fn abandoned_uploads_are_cleaned_up() {
+    let s = Setup::new();
+    s.put("kept", b"kept");
+    let token = Some(s.account.token);
+    let [old, recent] = [[1; 16], [2; 16]];
+    for id in [old, recent] {
+        let path = format!("/chunks/{}", hex::encode(id));
+        assert_eq!(s.status("PUT", &path, token, b"x"), 200);
+    }
+    fs::write(s.path("server/blobs/half.tmp"), b"x").unwrap();
+    assert_eq!(s.blobs().len(), 4);
+    // Make everything except `recent` eight days old.
+    let eight_days = 8 * 24 * 3600;
+    let sql = "UPDATE blobs SET created = created - ?1 WHERE id != ?2";
+    s.db().execute(sql, (eight_days as i64, recent)).unwrap();
+    for path in s.blobs() {
+        if !path.ends_with(hex::encode(recent)) {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            let then = SystemTime::now() - Duration::from_secs(eight_days);
+            file.set_modified(then).unwrap();
+        }
+    }
+    let s = s.restart();
+    assert_eq!(s.blobs().len(), 2);
+    assert_eq!(s.get("kept").unwrap(), b"kept");
+    // A commit that comes too late is refused instead of pointing at nothing.
+    for (id, want) in [(old, 410), (recent, 200)] {
+        let commit = Commit {
+            add: vec![id],
+            ..Commit::default()
+        };
+        let body = postcard::to_stdvec(&commit).unwrap();
+        assert_eq!(s.status("POST", "/commit", token, &body), want);
+    }
+}
+
+#[test]
+fn signup_can_be_closed_and_names_are_unique() {
+    let s = Setup::new();
+    assert!(account::register(&s.account.server, "owner", PASSWORD).is_err());
+    let s = s.restart();
+    assert!(account::register(&s.account.server, "new", PASSWORD).is_err());
+    // Logins and sessions survive a restart.
+    assert!(s.client().list().is_ok());
+    assert!(account::login(&s.account.server, "owner", PASSWORD).is_ok());
+}
+
+#[test]
+fn the_server_never_stores_the_password_or_a_usable_key() {
+    let s = Setup::new();
+    s.put_indexed("a", b"hello", "gas");
+    let secrets = [PASSWORD.as_bytes(), &s.account.space.0, &s.account.token];
+    for path in files_in(&s.path("server")).iter().filter(|p| p.is_file()) {
+        let data = fs::read(path).unwrap();
+        for secret in secrets {
+            assert!(!data.windows(secret.len()).any(|w| w == secret), "{path:?}");
+        }
+    }
 }

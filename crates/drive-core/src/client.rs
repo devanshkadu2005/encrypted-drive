@@ -10,7 +10,9 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
-    crypto::{CHUNK, Key, MAX_SEALED_CHUNK, SpaceKey, naive_token, open, pad, random, seal},
+    account::Account,
+    crypto::{CHUNK, Key, MAX_SEALED_CHUNK, naive_token, open, pad, random, seal},
+    http::Http,
     manifest::{ChunkRef, Commit, FileChange, Id, Manifest, StoredCounters, StoredManifest},
     mitra::{self, Address, Op, Value},
 };
@@ -20,9 +22,9 @@ const BATCH_FILES: usize = 1000;
 const BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct Client {
-    http: ureq::Agent,
-    server: String,
+    http: Http,
     meta: Key,
+    names: Key,
     naive: Key,
     mitra: mitra::Keys,
 }
@@ -68,19 +70,24 @@ struct Batch {
 }
 
 impl Client {
-    pub fn new(server: &str, space: &SpaceKey) -> Self {
-        Self {
-            http: ureq::agent(),
-            server: server.trim_end_matches('/').to_owned(),
+    pub fn new(account: &Account) -> Result<Self> {
+        let space = &account.space;
+        Ok(Self {
+            http: Http::new(&account.server, Some(account.token))?,
             meta: space.meta(),
+            names: space.names(),
             naive: space.naive_search(),
             mitra: mitra::Keys::new(space),
-        }
+        })
+    }
+
+    fn name_tag(&self, name: &str) -> [u8; 32] {
+        *blake3::keyed_hash(&self.names, name.as_bytes()).as_bytes()
     }
 
     // ponytail: downloads all manifests each call; page or cache them once that is slow.
     pub fn list(&self) -> Result<Files> {
-        let body = self.get("/manifests", u64::MAX)?;
+        let body = self.http.get("/manifests", u64::MAX)?;
         let mut files = HashMap::new();
         for s in postcard::from_bytes::<Vec<StoredManifest>>(&body)? {
             let manifest = Manifest::open(&self.meta, &s.file, s.version, &s.manifest)?;
@@ -135,6 +142,7 @@ impl Client {
                     self.index(&mut batch, old.id, Some(&old.manifest), None);
                     batch.commit.files.push(FileChange {
                         file: old.id,
+                        name: self.name_tag(&name),
                         expected_version: old.version,
                         manifest: None,
                     });
@@ -162,9 +170,10 @@ impl Client {
         for c in old.iter().flat_map(|f| &f.manifest.chunks).rev() {
             reusable.entry(c.hash).or_default().push(c);
         }
-        let (size, chunks, new_chunks) = self.upload(path, &mut reusable)?;
-        summary.new_chunks += new_chunks;
-        summary.reused_chunks += chunks.len() - new_chunks;
+        let (size, chunks, uploaded) = self.upload(path, &mut reusable)?;
+        summary.new_chunks += uploaded.len();
+        summary.reused_chunks += chunks.len() - uploaded.len();
+        batch.commit.add.extend(uploaded);
 
         let manifest = Manifest {
             name: name.clone(),
@@ -185,6 +194,7 @@ impl Client {
         batch.bytes += sealed.len();
         batch.commit.files.push(FileChange {
             file: id,
+            name: self.name_tag(&name),
             expected_version,
             manifest: Some(sealed),
         });
@@ -198,13 +208,14 @@ impl Client {
     }
 
     /// Encrypt and upload the chunks of a file that are not in `reusable`.
+    /// Also returns the IDs of the new blobs.
     fn upload(
         &self,
         path: &Path,
         reusable: &mut HashMap<[u8; 32], Vec<&ChunkRef>>,
-    ) -> Result<(u64, Vec<ChunkRef>, usize)> {
+    ) -> Result<(u64, Vec<ChunkRef>, Vec<Id>)> {
         let input = File::open(path).with_context(|| format!("can't open {path:?}"))?;
-        let (mut size, mut chunks, mut new_chunks) = (0, Vec::new(), 0);
+        let (mut size, mut chunks, mut uploaded) = (0, Vec::new(), Vec::new());
         let mut plain = Vec::with_capacity(CHUNK);
         loop {
             plain.clear();
@@ -223,18 +234,16 @@ impl Client {
             } else {
                 pad(&mut plain);
                 let (blob, key) = (random(), random());
-                self.http
-                    .put(format!("{}/chunks/{}", self.server, hex::encode(blob)))
-                    .send(&seal(&key, &blob, &plain)[..])
-                    .context("chunk upload failed")?;
+                let path = format!("/chunks/{}", hex::encode(blob));
+                self.http.put(&path, &seal(&key, &blob, &plain))?;
                 chunks.push(ChunkRef { hash, blob, key });
-                new_chunks += 1;
+                uploaded.push(blob);
             }
             if last {
                 break;
             }
         }
-        Ok((size, chunks, new_chunks))
+        Ok((size, chunks, uploaded))
     }
 
     /// Queue index updates for the words that differ between two versions of a file.
@@ -266,7 +275,8 @@ impl Client {
         // Addresses look random, so sorting hides which entries belong to the same file.
         batch.commit.entries.sort_unstable();
         ensure!(
-            self.post("/commit", &postcard::to_stdvec(&batch.commit)?)?,
+            self.http
+                .post("/commit", &postcard::to_stdvec(&batch.commit)?)?,
             "a file was changed by another upload at the same time, so this batch was not \
              saved; try again"
         );
@@ -304,7 +314,7 @@ impl Client {
                 version,
                 sealed: self.mitra.seal_counters(&counters, version)?,
             };
-            if self.post("/counters", &postcard::to_stdvec(&claim)?)? {
+            if self.http.post("/counters", &postcard::to_stdvec(&claim)?)? {
                 return Ok(entries);
             }
         }
@@ -312,7 +322,7 @@ impl Client {
     }
 
     fn counters(&self) -> Result<(u64, mitra::Counters)> {
-        let stored: StoredCounters = postcard::from_bytes(&self.get("/counters", u64::MAX)?)?;
+        let stored: StoredCounters = postcard::from_bytes(&self.http.get("/counters", u64::MAX)?)?;
         let counters = match stored.version {
             0 => mitra::Counters::default(),
             v => self.mitra.open_counters(v, &stored.sealed)?,
@@ -330,13 +340,8 @@ impl Client {
                 return Ok(vec![]); // never indexed, so there is nothing to ask the server
             }
             let wanted = postcard::to_stdvec(&self.mitra.addresses(&word, count))?;
-            let mut response = self
-                .http
-                .post(format!("{}/search", self.server))
-                .send(&wanted[..])
-                .context("search failed")?;
-            let body = response.body_mut().with_config().limit(u64::MAX);
-            let answers: Vec<Option<Value>> = postcard::from_bytes(&body.read_to_vec()?)?;
+            let answers = self.http.ask("/search", &wanted)?;
+            let answers: Vec<Option<Value>> = postcard::from_bytes(&answers)?;
             ensure!(answers.len() == count as usize, "wrong number of answers");
             Ok(names(files, &self.mitra.resolve(&word, &answers)?))
         };
@@ -346,7 +351,9 @@ impl Client {
     /// The same for one word through the naive index.
     pub fn naive_search(&self, files: &Files, word: &str) -> Result<Vec<String>> {
         let token = naive_token(&self.naive, &word.to_lowercase());
-        let body = self.get(&format!("/naive/{}", hex::encode(token)), u64::MAX)?;
+        let body = self
+            .http
+            .get(&format!("/naive/{}", hex::encode(token)), u64::MAX)?;
         let hits: Vec<Id> = postcard::from_bytes(&body)?;
         Ok(names(files, &hits.into_iter().collect()))
     }
@@ -366,7 +373,7 @@ impl Client {
         let mut left = manifest.size;
         for c in &manifest.chunks {
             let path = format!("/chunks/{}", hex::encode(c.blob));
-            let sealed = self.get(&path, MAX_SEALED_CHUNK as u64)?;
+            let sealed = self.http.get(&path, MAX_SEALED_CHUNK as u64)?;
             let plain = open(&c.key, &c.blob, &sealed)?;
             let len = left.min(CHUNK as u64);
             let data = plain.get(..len as usize).context("chunk is too short")?;
@@ -375,28 +382,6 @@ impl Client {
         }
         output.sync_all()?;
         Ok(())
-    }
-
-    fn get(&self, path: &str, limit: u64) -> Result<Vec<u8>> {
-        let mut response = self
-            .http
-            .get(format!("{}{path}", self.server))
-            .call()
-            .context("request to the server failed")?;
-        Ok(response
-            .body_mut()
-            .with_config()
-            .limit(limit)
-            .read_to_vec()?)
-    }
-
-    /// Returns false if the server reports a conflict with another writer.
-    fn post(&self, path: &str, body: &[u8]) -> Result<bool> {
-        match self.http.post(format!("{}{path}", self.server)).send(body) {
-            Ok(_) => Ok(true),
-            Err(ureq::Error::StatusCode(409)) => Ok(false),
-            Err(e) => Err(e).context("saving to the server failed"),
-        }
     }
 }
 
