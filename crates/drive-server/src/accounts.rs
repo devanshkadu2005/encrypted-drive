@@ -72,7 +72,7 @@ pub fn router() -> Router<Arc<Store>> {
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
 
-/// A valid login. Every handler that touches user data takes one, and passes `user` on.
+/// A valid login. Handlers of data in a space take a `Reader` or `Writer`, which need one.
 pub struct Session {
     pub user: i64,
     created: i64,
@@ -122,7 +122,8 @@ impl Accounts {
              ) STRICT;
              CREATE TABLE IF NOT EXISTS users (
                  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
-                 credential BLOB NOT NULL UNIQUE, record BLOB NOT NULL, keystore BLOB NOT NULL
+                 credential BLOB NOT NULL UNIQUE, record BLOB NOT NULL, keystore BLOB NOT NULL,
+                 public TEXT NOT NULL
              ) STRICT;
              CREATE TABLE IF NOT EXISTS sessions (
                  hash BLOB PRIMARY KEY, user INTEGER NOT NULL, created INTEGER NOT NULL
@@ -190,9 +191,15 @@ async fn register_finish(State(s): Shared, body: Bytes) -> Reply<Vec<u8>> {
         s.check_signup(&new.user)?;
         let record = check_record(&new.record)?;
         let added = s.db.lock().unwrap().execute(
-            "INSERT INTO users (name, credential, record, keystore) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT DO NOTHING",
-            (&new.user, new.credential, record, &new.keystore),
+            "INSERT INTO users (name, credential, record, keystore, public)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
+            (
+                &new.user,
+                new.credential,
+                record,
+                &new.keystore,
+                &new.public,
+            ),
         );
         match added.map_err(internal)? {
             1 => encode(&()),

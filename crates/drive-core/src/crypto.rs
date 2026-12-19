@@ -24,7 +24,7 @@ pub fn random<const N: usize>() -> [u8; N] {
     out
 }
 
-/// One random key per space. Purpose keys are derived from it and never stored.
+/// One random key per space and epoch. Purpose keys are derived from it and never stored.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct SpaceKey(pub Key);
 
@@ -47,6 +47,11 @@ impl SpaceKey {
     /// Key for the tag that stops two devices from creating the same file name.
     pub fn names(&self) -> Key {
         self.derive(b"encrypted-drive/v1/names")
+    }
+
+    /// Encrypts the key of the epoch before this one.
+    pub fn chain(&self) -> Key {
+        self.derive(b"encrypted-drive/v1/chain")
     }
 
     /// Key for the naive search tokens.
@@ -140,6 +145,7 @@ mod tests {
             space.mitra_search(),
             space.mitra_counters(),
             space.names(),
+            space.chain(),
             space.naive_search(),
         ];
         assert_eq!(std::collections::BTreeSet::from(keys).len(), keys.len());

@@ -72,9 +72,14 @@ impl Keys {
         (1..=count).map(|n| self.entry(word, n).0).collect()
     }
 
-    /// Decrypt the answers to [`Keys::addresses`]. The last operation on a file wins.
-    pub fn resolve(&self, word: &str, answers: &[Option<Value>]) -> Result<BTreeSet<Id>> {
-        let mut live = BTreeSet::new();
+    /// Decrypt the answers to [`Keys::addresses`] and apply them to `live`, the result of all
+    /// earlier epochs. The last operation on a file wins.
+    pub fn resolve(
+        &self,
+        word: &str,
+        answers: &[Option<Value>],
+        live: &mut BTreeSet<Id>,
+    ) -> Result<()> {
         for (n, answer) in (1..).zip(answers) {
             let Some(value) = answer else { continue };
             let mask = self.entry(word, n).1;
@@ -88,7 +93,7 @@ impl Keys {
                 bail!("corrupt search index entry");
             }
         }
-        Ok(live)
+        Ok(())
     }
 
     pub fn seal_counters(&self, counters: &Counters, version: u64) -> Result<Vec<u8>> {
@@ -148,11 +153,15 @@ mod tests {
             .zip(log)
             .map(|(n, (file, op))| Some(keys.encrypt("w", n, &file, op).1))
             .collect();
-        assert_eq!(keys.resolve("w", &answers).unwrap(), [a].into());
+        let resolve = |answers: &[_], mut live| keys.resolve("w", answers, &mut live).map(|_| live);
+        assert_eq!(resolve(&answers, [].into()).unwrap(), [a].into());
         answers[3] = None; // the second add of `a` never arrived
-        assert!(keys.resolve("w", &answers).unwrap().is_empty());
+        assert!(resolve(&answers, [].into()).unwrap().is_empty());
+        // Files found in an earlier epoch stay, unless this epoch deletes them.
+        let c = [3; 16];
+        assert_eq!(resolve(&answers, [a, b, c].into()).unwrap(), [c].into());
         answers[0] = Some([0; 17]);
-        assert!(keys.resolve("w", &answers).is_err());
+        assert!(resolve(&answers, [].into()).is_err());
     }
 
     #[test]
