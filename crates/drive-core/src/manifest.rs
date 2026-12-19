@@ -53,9 +53,12 @@ impl Manifest {
     }
 }
 
-/// Body of `POST /commit`. The server applies all of it or none of it.
+/// Body of `POST /spaces/{space}/commit`. The server applies all of it or none of it.
 #[derive(Serialize, Deserialize, Default)]
 pub struct Commit {
+    /// Refused unless this is the space's current epoch. Otherwise a device that missed a
+    /// revocation would upload files the revoked member can read.
+    pub epoch: u64,
     pub files: Vec<FileChange>,
     /// Newly uploaded blobs. Blobs no commit ever names are cleaned up.
     pub add: Vec<Id>,
@@ -79,18 +82,20 @@ pub struct FileChange {
     pub manifest: Option<Vec<u8>>,
 }
 
-/// The encrypted counter table. Version 0 means there is none yet.
+/// The encrypted counter table of one epoch. Version 0 means there is none yet.
 #[derive(Serialize, Deserialize, Default)]
 pub struct StoredCounters {
     pub version: u64,
     pub sealed: Vec<u8>,
 }
 
-/// One row of `GET /manifests`.
+/// One row of `GET /spaces/{space}/manifests`.
 #[derive(Serialize, Deserialize)]
 pub struct StoredManifest {
     pub file: Id,
     pub version: u64,
+    /// Whose key the manifest is encrypted with.
+    pub epoch: u64,
     pub manifest: Vec<u8>,
 }
 

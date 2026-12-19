@@ -1,9 +1,18 @@
 //! Requests to the server, with the session token.
 
+use std::sync::LazyLock;
+
 use anyhow::{Context, Error, Result, anyhow, bail};
 use ureq::{Body, http::Response, http::Uri};
 
 use crate::crypto::Key;
+
+/// Shared by everything in the process, so that connections are reused. One connection per
+/// `Http` can use up every local port on a busy computer.
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    let config = ureq::Agent::config_builder().max_idle_connections(100);
+    config.build().into()
+});
 
 pub struct Http {
     agent: ureq::Agent,
@@ -15,7 +24,7 @@ impl Http {
     pub fn new(server: &str, token: Option<Key>) -> Result<Self> {
         check_transport(server)?;
         Ok(Self {
-            agent: ureq::agent(),
+            agent: AGENT.clone(),
             server: server.trim_end_matches('/').into(),
             authorization: token.map_or(String::new(), |t| format!("Bearer {}", hex::encode(t))),
         })
@@ -63,9 +72,13 @@ fn explain(e: ureq::Error) -> Error {
     match e {
         ureq::Error::StatusCode(401) => anyhow!("not logged in, or the login expired"),
         ureq::Error::StatusCode(403) => anyhow!("the server doesn't allow this"),
+        ureq::Error::StatusCode(404) => anyhow!("the server has nothing by that name"),
         ureq::Error::StatusCode(409) => anyhow!("that already exists"),
         ureq::Error::StatusCode(410) => {
             anyhow!("the server cleaned up part of this unfinished upload; try again")
+        }
+        ureq::Error::StatusCode(412) => {
+            anyhow!("sharing was changed on another device, so nothing was saved; try again")
         }
         ureq::Error::StatusCode(429) => {
             anyhow!("too many logins for this user; wait 15 minutes")

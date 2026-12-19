@@ -11,6 +11,7 @@ use drive_core::{
     account::{self, Account},
     client::{Change, Client},
     keywords,
+    space::{MAIN, Space},
 };
 
 /// End-to-end encrypted drive.
@@ -19,6 +20,9 @@ struct Args {
     /// Where this device keeps its login. Anyone with this file can read all your files.
     #[arg(long, default_value = "drive.key")]
     key: PathBuf,
+    /// Which space to use: NAME for your own, OWNER/NAME for one shared with you
+    #[arg(long, default_value = MAIN, global = true)]
+    space: String,
     #[command(subcommand)]
     command: Command,
 }
@@ -33,6 +37,16 @@ enum Command {
     Logout,
     /// Change the password and log out every other device
     Passwd,
+    /// Show your user name and the code others check before sharing with you
+    Whoami,
+    /// List your spaces and the ones shared with you
+    Spaces,
+    /// Create a space, so that you can share it without sharing your other files
+    Create { space: String },
+    /// Let someone read and search a space of yours. They can't change it
+    Share { space: String, user: String },
+    /// Stop sharing with someone. They keep whatever they could already read
+    Revoke { space: String, user: String },
     /// Upload files and folders, or new versions of them
     Put {
         /// Don't make .txt, .md and .eml files searchable
@@ -104,15 +118,46 @@ fn main() -> Result<()> {
             }
             return Ok(());
         }
+        Command::Whoami => {
+            let me = load(&args.key)?.me()?;
+            println!("{}\ncode: {}", me.user, me.code());
+            return Ok(());
+        }
+        Command::Spaces => return list_spaces(&load(&args.key)?),
+        Command::Create { space } => {
+            let created = load(&args.key)?.create_space(space)?;
+            ensure!(created, "you already have a space named {space}");
+            return Ok(());
+        }
+        Command::Share { space, user } => {
+            let account = load(&args.key)?;
+            let space = account.space(space)?;
+            return share(&account, &space, user);
+        }
+        Command::Revoke { space, user } => {
+            let account = load(&args.key)?;
+            account.revoke(&account.space(space)?, user)?;
+            println!(
+                "{user} can't read anything added from now on, but may have kept copies of \
+                 what was there before"
+            );
+            return Ok(());
+        }
         _ => {}
     }
-    let client = Client::new(&load(&args.key)?)?;
+    let account = load(&args.key)?;
+    let client = Client::new(&account, &account.space(&args.space)?)?;
     let mut files = client.list()?;
     match args.command {
         Command::Register(_)
         | Command::Login(_)
         | Command::Logout
         | Command::Passwd
+        | Command::Whoami
+        | Command::Spaces
+        | Command::Create { .. }
+        | Command::Share { .. }
+        | Command::Revoke { .. }
         | Command::Keywords { .. } => unreachable!(),
         Command::Put {
             no_index,
@@ -166,7 +211,7 @@ fn main() -> Result<()> {
             for (word, names) in words.iter().zip(found?) {
                 println!("{word}: {} files", names.len());
                 for name in names {
-                    println!("  {name}");
+                    println!("  {}", printable(&name));
                 }
             }
         }
@@ -176,12 +221,54 @@ fn main() -> Result<()> {
             for f in files {
                 println!(
                     "{:>12}  v{}  {}",
-                    f.manifest.size, f.version, f.manifest.name
+                    f.manifest.size,
+                    f.version,
+                    printable(&f.manifest.name)
                 );
             }
         }
     }
     Ok(())
+}
+
+fn list_spaces(account: &Account) -> Result<()> {
+    let spaces = account.spaces()?;
+    for space in &spaces.readable {
+        let users = space.members.iter().flatten().map(|m| m.user.as_str());
+        let users = Vec::from_iter(users).join(", ");
+        let shared = match (&space.members, users.is_empty()) {
+            (None, _) => "read-only".into(),
+            (_, true) => "not shared".into(),
+            _ => format!("shared with {users}"),
+        };
+        println!("{}  ({shared})", space.label());
+    }
+    for owner in &spaces.unreadable {
+        println!("a space of {owner} can't be opened: its keys are damaged or not meant for you");
+    }
+    Ok(())
+}
+
+fn share(account: &Account, space: &Space, user: &str) -> Result<()> {
+    let member = account.look_up(user)?;
+    println!("{user}'s code: {}", member.code());
+    println!("Ask {user} to run `whoami`. If it shows another code, the server is cheating: stop.");
+    println!(
+        "{user} will be able to read every file in {}, and to find out which words files you \
+         deleted from it contained.",
+        space.name
+    );
+    print!("Do the codes match? Type yes to share: ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    stdin().read_line(&mut answer)?;
+    ensure!(answer.trim() == "yes", "not shared");
+    account.share(space, member)
+}
+
+/// In a shared space someone else picks the file names. They must not control this terminal.
+fn printable(name: &str) -> String {
+    name.replace(char::is_control, "\u{fffd}")
 }
 
 /// Every file in `paths`, looking inside folders. Sorted, so runs are repeatable.

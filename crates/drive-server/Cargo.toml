@@ -24,6 +24,7 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net"] }
 
 [dev-dependencies]
 blake3 = "1.8.9"
+chacha20 = { version = "0.10", features = ["xchacha", "cipher"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["rt-multi-thread"] }
 ureq = { version = "3.6.0", default-features = false }
