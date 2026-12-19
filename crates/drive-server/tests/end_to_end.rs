@@ -17,7 +17,8 @@ use drive_core::{
     client::{Change, Client, Files, Summary},
     crypto::{CHUNK, SpaceKey, random},
     keywords,
-    manifest::Commit,
+    manifest::{Commit, StoredCounters},
+    space::{MAIN, Space},
 };
 use drive_server::Options;
 use tempfile::TempDir;
@@ -93,7 +94,29 @@ impl Setup {
     }
 
     fn client(&self) -> Client {
-        Client::new(&self.account).unwrap()
+        open(&self.account, MAIN)
+    }
+
+    fn space(&self) -> Space {
+        self.account.space(MAIN).unwrap()
+    }
+
+    /// Address of the owner's main space.
+    fn root(&self) -> String {
+        format!("/spaces/{}", hex::encode(self.space().id))
+    }
+
+    fn user(&self, name: &str) -> Account {
+        account::register(&self.account.server, name, PASSWORD).unwrap()
+    }
+
+    fn share(&self, user: &str) {
+        let member = self.account.look_up(user).unwrap();
+        self.account.share(&self.space(), member).unwrap();
+    }
+
+    fn revoke(&self, user: &str) {
+        self.account.revoke(&self.space(), user).unwrap();
     }
 
     fn db(&self) -> rusqlite::Connection {
@@ -150,9 +173,7 @@ impl Setup {
     }
 
     fn search(&self, word: &str) -> Vec<String> {
-        let client = self.client();
-        let found = client.search(&client.list().unwrap(), &[word.into()]);
-        found.unwrap().remove(0)
+        search(&self.client(), word)
     }
 
     /// Addresses the server saw, in order: in uploads, accepted or not, or in searches.
@@ -176,6 +197,15 @@ impl Setup {
     fn blobs(&self) -> Vec<PathBuf> {
         files_in(&self.path("server/blobs"))
     }
+}
+
+fn open(account: &Account, space: &str) -> Client {
+    Client::new(account, &account.space(space).unwrap()).unwrap()
+}
+
+fn search(client: &Client, word: &str) -> Vec<String> {
+    let found = client.search(&client.list().unwrap(), &[word.into()]);
+    found.unwrap().remove(0)
 }
 
 fn files_in(dir: &Path) -> Vec<PathBuf> {
@@ -255,7 +285,12 @@ fn server_stores_no_plaintext_and_only_padded_sizes() {
     assert!(stored.len() >= 2);
     for path in stored {
         let bytes = fs::read(&path).unwrap();
-        for needle in [&secret[..], b"secret-name", b"pipeline", &s.account.space.0] {
+        for needle in [
+            &secret[..],
+            b"secret-name",
+            b"pipeline",
+            &s.space().keys[0].0,
+        ] {
             let found = bytes.windows(needle.len()).any(|w| w == needle);
             assert!(!found, "plaintext in {path:?}");
         }
@@ -285,9 +320,9 @@ fn tampering_is_detected_and_leaves_no_output() {
 fn wrong_key_reads_nothing() {
     let s = Setup::new();
     s.put("f", b"hello");
-    let mut account = s.account.clone();
-    account.space = SpaceKey(random());
-    assert!(Client::new(&account).unwrap().list().is_err());
+    let mut space = s.space();
+    space.keys = vec![SpaceKey(random())];
+    assert!(Client::new(&s.account, &space).unwrap().list().is_err());
 }
 
 #[test]
@@ -374,7 +409,9 @@ fn random_history(seed: u64, steps: usize) {
     let s = Setup::new();
     let mut rng = Rng(seed);
     let mut plain: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
-    let (mut rejected, mut deleted) = (0, 0);
+    let (mut rejected, mut deleted, mut revoked) = (0, 0, 0);
+    let bob = s.user("bob");
+    let mut shared = false;
     let all = WORDS.map(String::from);
     for step in 0..steps {
         let client = s.client();
@@ -414,15 +451,30 @@ fn random_history(seed: u64, steps: usize) {
             }
         }
 
-        let reader = s.client();
-        let found = reader.search(&reader.list().unwrap(), &all).unwrap();
-        for (word, found) in WORDS.iter().zip(found) {
-            let has = |(_, words): &(&String, &BTreeSet<&str>)| words.contains(word);
-            let want: Vec<_> = plain.iter().filter(has).map(|(n, _)| n.clone()).collect();
-            assert_eq!(found, want, "seed {seed}, step {step}, word {word}");
+        if rng.below(4) == 0 {
+            match shared {
+                true => s.revoke("bob"),
+                false => s.share("bob"),
+            }
+            revoked += shared as usize;
+            shared = !shared;
+        }
+        assert_eq!(bob.space("owner/main").is_ok(), shared);
+
+        let readers = [Some(s.client()), shared.then(|| open(&bob, "owner/main"))];
+        for reader in readers.into_iter().flatten() {
+            let found = reader.search(&reader.list().unwrap(), &all).unwrap();
+            for (word, found) in WORDS.iter().zip(found) {
+                let has = |(_, words): &(&String, &BTreeSet<&str>)| words.contains(word);
+                let want: Vec<_> = plain.iter().filter(has).map(|(n, _)| n.clone()).collect();
+                assert_eq!(found, want, "seed {seed}, step {step}, word {word}");
+            }
         }
     }
-    assert!(rejected > 0 && deleted > 0, "seed {seed} tested too little");
+    assert!(
+        rejected > 0 && deleted > 0 && revoked > 0,
+        "seed {seed} tested too little"
+    );
     let seen = s.seen("seen_entries");
     assert_eq!(
         BTreeSet::from_iter(&seen).len(),
@@ -596,7 +648,7 @@ fn a_new_device_needs_only_the_password() {
     assert_eq!(s.get("a").unwrap(), b"hello");
     s.put_indexed("b", b"2", "gas"); // and it can write what the first device then finds
     s.account.logout().unwrap();
-    assert!(s.client().list().is_err());
+    assert!(s.account.spaces().is_err());
     s.account = first;
     assert_eq!(s.search("gas"), ["a", "b"]);
 }
@@ -609,11 +661,11 @@ fn changing_the_password_keeps_the_files_and_ends_other_logins() {
     let new = "a completely new one";
     assert!(s.account.change_password("not the old one", new).is_err());
     assert!(s.account.change_password(PASSWORD, "short").is_err());
-    assert!(Client::new(&other).unwrap().list().is_ok());
+    assert!(other.spaces().is_ok());
 
     let changed = s.account.change_password(PASSWORD, new).unwrap();
     for old in [&s.account, &other] {
-        assert!(Client::new(old).unwrap().list().is_err());
+        assert!(old.spaces().is_err());
     }
     assert!(account::login(&s.account.server, "owner", PASSWORD).is_err());
     s.account = changed;
@@ -637,9 +689,9 @@ fn old_sessions_expire_and_cannot_change_the_password() {
         assert_eq!(s.status("POST", path, token, b"junk"), 403);
     }
     age(29 * 24 * 3600);
-    assert_eq!(s.status("GET", "/manifests", token, b""), 200);
+    assert_eq!(s.status("GET", "/spaces", token, b""), 200);
     age(31 * 24 * 3600);
-    assert_eq!(s.status("GET", "/manifests", token, b""), 401);
+    assert_eq!(s.status("GET", "/spaces", token, b""), 401);
 }
 
 #[test]
@@ -675,16 +727,19 @@ fn guessing_passwords_is_limited() {
 #[test]
 fn every_data_route_needs_a_login() {
     let s = Setup::new();
-    let id = hex::encode([0; 16]);
+    let (id, root) = (hex::encode([0; 16]), s.root());
     for (method, path) in [
-        ("PUT", format!("/chunks/{id}")),
-        ("GET", format!("/chunks/{id}")),
-        ("GET", "/manifests".into()),
-        ("POST", "/commit".into()),
-        ("GET", "/counters".into()),
-        ("POST", "/counters".into()),
-        ("POST", "/search".into()),
-        ("GET", format!("/naive/{id}{id}")),
+        ("GET", "/spaces".into()),
+        ("POST", "/spaces".into()),
+        ("POST", "/users/key".into()),
+        ("PUT", format!("{root}/chunks/{id}")),
+        ("GET", format!("{root}/chunks/{id}")),
+        ("GET", format!("{root}/manifests")),
+        ("POST", format!("{root}/commit")),
+        ("GET", format!("{root}/counters/1")),
+        ("POST", format!("{root}/counters/1")),
+        ("POST", format!("{root}/search")),
+        ("GET", format!("{root}/naive/{id}{id}")),
         ("POST", "/password/start".into()),
         ("POST", "/password/finish".into()),
         ("POST", "/logout".into()),
@@ -700,31 +755,50 @@ fn every_data_route_needs_a_login() {
 fn users_cannot_touch_each_other() {
     let s = Setup::new();
     s.put_indexed("a", b"hello", "gas");
-    let mallory = account::register(&s.account.server, "mallory", PASSWORD).unwrap();
-    let client = Client::new(&mallory).unwrap();
+    let mallory = s.user("mallory");
+    let client = open(&mallory, MAIN);
     let mut files = client.list().unwrap();
     assert!(files.is_empty());
-    // The same file name and words are fine, and stay separate.
+    // The same space name, file name and words are fine, and stay separate.
     client
         .apply(&mut files, [s.change("a", b"mine", "gas", false)])
         .unwrap();
     assert_eq!(s.search("gas"), ["a"]);
     assert_eq!(s.get("a").unwrap(), b"hello");
 
-    let owned = &s.client().list().unwrap()["a"];
-    let blob = owned.manifest.chunks[0].blob;
-    let path = format!("/chunks/{}", hex::encode(blob));
-    assert_eq!(s.status("GET", &path, Some(mallory.token), b""), 404);
-    assert_eq!(s.status("PUT", &path, Some(mallory.token), b"x"), 409);
+    // Mallory's client, pointed at the owner's space: the server treats it as missing.
+    let owners = s.space();
+    assert!(Client::new(&mallory, &owners).unwrap().list().is_err());
+    assert!(mallory.revoke(&owners, "owner").is_err());
+    let mut update = owners.clone();
+    update.members = Some(vec![]);
+    assert!(
+        mallory
+            .share(&update, s.account.look_up("mallory").unwrap())
+            .is_err()
+    );
+    let error = mallory.share(&update, s.account.me().unwrap());
+    assert!(error.unwrap_err().to_string().contains("nothing by that"));
+
+    let blob = s.client().list().unwrap()["a"].manifest.chunks[0].blob;
+    let mine = format!("/spaces/{}", hex::encode(mallory.space(MAIN).unwrap().id));
+    let token = Some(mallory.token);
+    for root in [s.root(), mine.clone()] {
+        let path = format!("{root}/chunks/{}", hex::encode(blob));
+        assert_eq!(s.status("GET", &path, token, b""), 404);
+    }
+    let path = format!("{mine}/chunks/{}", hex::encode(blob));
+    assert_eq!(s.status("PUT", &path, token, b"x"), 409);
     let mut commit = Commit {
+        epoch: 1,
         delete: vec![blob],
         ..Commit::default()
     };
     let send = |c: &Commit| {
         let body = postcard::to_stdvec(c).unwrap();
-        s.status("POST", "/commit", Some(mallory.token), &body)
+        s.status("POST", &format!("{mine}/commit"), token, &body)
     };
-    assert_eq!(send(&commit), 200); // ignored, because the blob isn't Mallory's
+    assert_eq!(send(&commit), 200); // ignored, because the blob isn't in Mallory's space
     commit.add = vec![blob];
     assert_eq!(send(&commit), 410);
     assert_eq!(s.get("a").unwrap(), b"hello");
@@ -737,7 +811,7 @@ fn abandoned_uploads_are_cleaned_up() {
     let token = Some(s.account.token);
     let [old, recent] = [[1; 16], [2; 16]];
     for id in [old, recent] {
-        let path = format!("/chunks/{}", hex::encode(id));
+        let path = format!("{}/chunks/{}", s.root(), hex::encode(id));
         assert_eq!(s.status("PUT", &path, token, b"x"), 200);
     }
     fs::write(s.path("server/blobs/half.tmp"), b"x").unwrap();
@@ -759,11 +833,13 @@ fn abandoned_uploads_are_cleaned_up() {
     // A commit that comes too late is refused instead of pointing at nothing.
     for (id, want) in [(old, 410), (recent, 200)] {
         let commit = Commit {
+            epoch: 1,
             add: vec![id],
             ..Commit::default()
         };
         let body = postcard::to_stdvec(&commit).unwrap();
-        assert_eq!(s.status("POST", "/commit", token, &body), want);
+        let path = format!("{}/commit", s.root());
+        assert_eq!(s.status("POST", &path, token, &body), want);
     }
 }
 
@@ -782,11 +858,425 @@ fn signup_can_be_closed_and_names_are_unique() {
 fn the_server_never_stores_the_password_or_a_usable_key() {
     let s = Setup::new();
     s.put_indexed("a", b"hello", "gas");
-    let secrets = [PASSWORD.as_bytes(), &s.account.space.0, &s.account.token];
+    s.user("bob");
+    s.share("bob");
+    s.revoke("bob");
+    let keys = s.space().keys;
+    // The keystore holds the private key as text, then 32 secret bytes.
+    let keystore = postcard::to_stdvec(&s.account.keystore).unwrap();
+    let (private, secret) = keystore.split_at(keystore.len() - 32);
+    let secrets = [
+        PASSWORD.as_bytes(),
+        &keys[0].0,
+        &keys[1].0,
+        &s.account.token,
+        &private[2..],
+        secret,
+    ];
     for path in files_in(&s.path("server")).iter().filter(|p| p.is_file()) {
         let data = fs::read(path).unwrap();
         for secret in secrets {
             assert!(!data.windows(secret.len()).any(|w| w == secret), "{path:?}");
         }
     }
+}
+
+#[test]
+fn a_member_can_read_and_search_but_not_write() {
+    let s = Setup::new();
+    s.put_indexed("a", b"hello", "gas pipeline");
+    let bob = s.user("bob");
+    s.share("bob");
+    let client = open(&bob, "owner/main");
+    let mut files = client.list().unwrap();
+    assert_eq!(search(&client, "gas"), ["a"]);
+    client.download(&files["a"], &s.path("bobs")).unwrap();
+    assert_eq!(fs::read(s.path("bobs")).unwrap(), b"hello");
+
+    let change = s.change("a", b"changed", "", false);
+    let error = client.apply(&mut files, [change]).unwrap_err();
+    assert!(error.to_string().contains("only owner"), "{error}");
+    let eve = s.user("eve").me().unwrap();
+    let space = bob.space("owner/main").unwrap();
+    assert!(bob.share(&space, eve).is_err());
+    assert!(bob.revoke(&space, "bob").is_err());
+
+    // The server refuses too, whatever the client does.
+    let root = s.root();
+    let commit = postcard::to_stdvec(&Commit::default()).unwrap();
+    let claim = postcard::to_stdvec(&StoredCounters::default()).unwrap();
+    for (method, path, body) in [
+        (
+            "PUT",
+            format!("{root}/chunks/{}", hex::encode([9; 16])),
+            &commit,
+        ),
+        ("POST", format!("{root}/commit"), &commit),
+        ("POST", format!("{root}/counters/1"), &claim),
+    ] {
+        assert_eq!(
+            s.status(method, &path, Some(bob.token), body),
+            403,
+            "{path}"
+        );
+    }
+    let mut forged = space;
+    forged.members = Some(vec![]);
+    assert!(bob.share(&forged, s.user("x").me().unwrap()).is_err());
+
+    s.put_indexed("b", b"2", "gas"); // the owner keeps writing, and Bob sees it
+    assert_eq!(search(&client, "gas"), ["a", "b"]);
+    assert_eq!(bob.space(MAIN).unwrap().label(), MAIN, "Bob has his own");
+}
+
+#[test]
+fn sharing_one_space_leaves_the_others_private() {
+    let s = Setup::new();
+    s.put_indexed("private", b"1", "gas");
+    assert!(s.account.create_space("trip").unwrap());
+    assert!(!s.account.create_space("trip").unwrap());
+    let trip = s.account.space("trip").unwrap();
+    let bob = s.user("bob");
+    s.account.share(&trip, bob.me().unwrap()).unwrap();
+    let writer = open(&s.account, "trip");
+    writer
+        .apply(&mut Files::new(), [s.change("plan", b"2", "gas", false)])
+        .unwrap();
+
+    let labels: Vec<_> = bob.spaces().unwrap().readable;
+    let labels: Vec<_> = labels.iter().map(Space::label).collect();
+    assert_eq!(labels, ["main", "owner/trip"]);
+    assert_eq!(search(&open(&bob, "owner/trip"), "gas"), ["plan"]);
+    assert_eq!(s.search("gas"), ["private"]);
+    let path = format!("{}/manifests", s.root());
+    assert_eq!(s.status("GET", &path, Some(bob.token), b""), 404);
+}
+
+/// Every distinct blob value stored anywhere in the server's database, and every blob file.
+fn dump(s: &Setup) -> BTreeSet<Vec<u8>> {
+    let db = s.db();
+    let mut tables = db
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
+        .unwrap();
+    let tables = tables.query_map([], |r| r.get::<_, String>(0)).unwrap();
+    let mut out = BTreeSet::new();
+    for table in tables {
+        let table = table.unwrap();
+        let mut rows = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let columns = rows.column_count();
+        let mut rows = rows.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for i in 0..columns {
+                if let rusqlite::types::ValueRef::Blob(b) = row.get_ref(i).unwrap() {
+                    out.insert(b.to_vec());
+                }
+            }
+        }
+    }
+    out.extend(s.blobs().iter().map(|p| fs::read(p).unwrap()));
+    out
+}
+
+/// Bob kept all his keys, and gets a full copy of the server, including what a curious server
+/// records. He still can't open, recognise or confirm anything added after he was revoked.
+#[test]
+fn a_revoked_member_with_a_full_server_copy_reads_nothing_new() {
+    use drive_core::{manifest::Manifest, mitra};
+
+    let s = Setup::new();
+    let bob = s.user("bob");
+    s.share("bob");
+    let before = dump(&s);
+    s.put_indexed("old", b"old secret", "gas pipeline");
+    let bobs = bob.space("owner/main").unwrap();
+    let old_client = Client::new(&bob, &bobs).unwrap();
+    let old_files = old_client.list().unwrap();
+    let known = dump(&s);
+
+    s.revoke("bob");
+    assert!(bob.space("owner/main").is_err());
+    assert!(old_client.list().is_err(), "the server lets him in");
+    assert!(
+        old_client
+            .download(&old_files["old"], &s.path("x"))
+            .is_err()
+    );
+    s.put_indexed("old", b"old secret, appended", "gas price");
+    s.put_indexed("new", b"new secret", "gas pipeline");
+    s.remove("new");
+    s.put_indexed("new", b"new secret", "gas pipeline");
+    let after = dump(&s);
+
+    // Everything Bob could try: his space keys and what is derived from them, the chunk keys
+    // he saw, and his private key.
+    let bob_key = bobs.keys[0].clone();
+    let mut keys = vec![
+        bob_key.0,
+        bob_key.meta(),
+        bob_key.chain(),
+        bob_key.names(),
+        bob_key.mitra_search(),
+        bob_key.mitra_counters(),
+        bob_key.naive_search(),
+    ];
+    let chunks = &old_files["old"].manifest.chunks;
+    keys.extend(chunks.iter().map(|c| c.key));
+    // XChaCha20-Poly1305 without the tag check, so a wrong guess of the bound data can't
+    // make this test pass by accident.
+    let reads = |key: &[u8; 32], sealed: &[u8], secret: &[u8]| {
+        use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+        let Some((nonce, body)) = sealed.split_at_checked(24) else {
+            return false;
+        };
+        let nonce: [u8; 24] = nonce.try_into().unwrap();
+        let mut plain = body.to_vec();
+        let mut cipher = chacha20::XChaCha20::new(key.into(), &nonce.into());
+        cipher.seek(64u32);
+        cipher.apply_keystream(&mut plain);
+        plain.windows(secret.len()).any(|w| w == secret)
+    };
+    let readable = |rows: &BTreeSet<Vec<u8>>, secrets: &[&[u8]]| {
+        let tries = |row: &Vec<u8>| {
+            keys.iter()
+                .any(|k| secrets.iter().any(|secret| reads(k, row, secret)))
+        };
+        rows.iter().filter(|row| tries(row)).count()
+    };
+    let old_rows: BTreeSet<_> = known.difference(&before).cloned().collect();
+    let new_rows: BTreeSet<_> = after.difference(&known).cloned().collect();
+    // The method works: it finds the old manifest and the old chunk.
+    assert_eq!(readable(&old_rows, &[b"pipeline"]), 1);
+    assert_eq!(readable(&old_rows, &[b"old secret"]), 1);
+    let current = &s.space().keys[1];
+    let secrets: [&[u8]; 5] = [
+        b"pipeline",
+        b"price",
+        b"appended",
+        b"new secret",
+        &current.0,
+    ];
+    assert!(new_rows.len() > 10);
+    assert_eq!(readable(&new_rows, &secrets), 0);
+    // The proper way in, through the library, fails as well.
+    for f in s.client().list().unwrap().values() {
+        let sealed = f.manifest.seal(&current.meta(), &f.id, f.version).unwrap();
+        assert!(Manifest::open(&bob_key.meta(), &f.id, f.version, &sealed).is_err());
+    }
+
+    // Index entries, counters and names under Bob's keys: present before, absent after.
+    let index = mitra::Keys::new(&bob_key);
+    let guesses = |rows: &BTreeSet<Vec<u8>>| {
+        let words = ["gas", "pipeline", "price"];
+        let mut found = 0;
+        for word in words {
+            let mine = index.addresses(word, 50);
+            found += mine.iter().filter(|a| rows.contains(&a[..])).count();
+        }
+        for name in ["old", "new"] {
+            let tag = blake3::keyed_hash(&bob_key.names(), name.as_bytes());
+            found += rows.contains(&tag.as_bytes()[..]) as usize;
+        }
+        found
+    };
+    assert_eq!(guesses(&old_rows), 3, "two words and a name");
+    assert_eq!(guesses(&new_rows), 0);
+    let opens = |rows: &BTreeSet<Vec<u8>>| {
+        let opens = |row: &&Vec<u8>| (1..50).any(|v| index.open_counters(v, row).is_ok());
+        rows.iter().filter(opens).count()
+    };
+    assert_eq!((opens(&old_rows), opens(&new_rows)), (1, 0));
+}
+
+#[test]
+fn a_member_added_after_a_revocation_sees_old_files_and_later_deletes() {
+    let s = Setup::new();
+    s.put_indexed("kept", b"1", "gas");
+    s.put_indexed("dropped", b"2", "gas oil");
+    s.user("bob");
+    s.share("bob");
+    for _ in 0..3 {
+        s.revoke("bob");
+        s.share("bob");
+    }
+    assert_eq!(s.space().epoch(), 4);
+    s.remove("dropped"); // indexed in epoch 1, deleted in epoch 4
+    s.put_indexed("edited", b"3", "gas");
+
+    let carol = s.user("carol");
+    s.share("carol");
+    for client in [s.client(), open(&carol, "owner/main")] {
+        assert_eq!(search(&client, "gas"), ["edited", "kept"]);
+        assert!(search(&client, "oil").is_empty());
+        let out = s.path(&hex::encode(random::<8>()));
+        client
+            .download(&client.list().unwrap()["kept"], &out)
+            .unwrap();
+        assert_eq!(fs::read(out).unwrap(), b"1");
+    }
+    // Others keep their access when one person is revoked.
+    s.revoke("bob");
+    s.put_indexed("later", b"4", "gas");
+    assert_eq!(
+        search(&open(&carol, "owner/main"), "gas"),
+        ["edited", "kept", "later"]
+    );
+}
+
+#[test]
+fn naive_search_works_across_epochs() {
+    let s = Setup::new();
+    s.user("bob");
+    let put = |name: &str, text: &str| {
+        let client = s.client();
+        let change = s.change(name, text.as_bytes(), text, true);
+        client.apply(&mut client.list().unwrap(), [change]).unwrap();
+    };
+    let find = |word: &str| {
+        let client = s.client();
+        let found = client.naive_search(&client.list().unwrap(), word);
+        found.unwrap()
+    };
+    put("a", "gas oil");
+    s.share("bob");
+    s.revoke("bob");
+    put("a", "gas"); // `oil` goes; `gas` stays under its old token
+    put("b", "gas");
+    assert_eq!(find("gas"), ["a", "b"]);
+    assert!(find("oil").is_empty());
+    s.remove("a");
+    assert_eq!(find("gas"), ["b"]);
+    let left = "SELECT count(*) FROM naive_index";
+    let left: i64 = s.db().query_row(left, [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 1);
+}
+
+/// The owner's other device still has the old key. It must not upload anything with it.
+#[test]
+fn a_device_that_missed_a_revocation_cannot_write() {
+    let s = Setup::new();
+    s.put_indexed("a", b"1", "gas");
+    s.user("bob");
+    s.share("bob");
+    let stale = s.client();
+    let mut files = stale.list().unwrap();
+    s.revoke("bob");
+    let entries = s.seen("seen_entries").len();
+    for words in ["gas", ""] {
+        // With words the claim is refused, so no index entry is ever sent. Without, the commit.
+        for name in ["a", "b"] {
+            let result = stale.apply(&mut files, [s.change(name, b"2", words, false)]);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("sharing was changed"), "{error}");
+        }
+    }
+    let gone = Change::Remove { name: "a".into() };
+    assert!(stale.apply(&mut files, [Ok(gone)]).is_err());
+    assert_eq!(s.seen("seen_entries").len(), entries);
+    assert_eq!(s.get("a").unwrap(), b"1");
+    s.put_indexed("b", b"2", "gas");
+    assert!(stale.list().is_err(), "it can't read the new epoch either");
+    assert_eq!(s.search("gas"), ["a", "b"]);
+}
+
+#[test]
+fn two_devices_changing_members_at_once_never_undo_each_other() {
+    let s = Setup::new();
+    let (bob, carol) = (s.user("bob"), s.user("carol"));
+    s.share("bob");
+    let stale = s.space();
+    s.revoke("bob");
+    // A device that still thinks Bob is a member adds Carol. That must not bring Bob back.
+    let error = s.account.share(&stale, carol.me().unwrap()).unwrap_err();
+    assert!(error.to_string().contains("try again"), "{error}");
+    assert!(s.account.revoke(&stale, "bob").is_err());
+    assert!(bob.space("owner/main").is_err());
+    s.share("carol");
+    assert!(bob.space("owner/main").is_err());
+    assert!(carol.space("owner/main").is_ok());
+
+    // The server revokes, but its answer is lost.
+    let space = s.space();
+    s.crash.answer_lost.store(true, SeqCst);
+    s.crash.after_requests.store(0, SeqCst);
+    assert!(s.account.revoke(&space, "carol").is_err());
+    assert_eq!(s.space().members, Some(vec![]));
+    s.put_indexed("a", b"1", "gas");
+    assert_eq!(s.search("gas"), ["a"]);
+}
+
+#[test]
+fn sharing_mistakes_are_refused() {
+    let s = Setup::new();
+    let bob = s.user("bob").me().unwrap();
+    assert!(s.account.look_up("nobody").is_err());
+    assert_eq!(s.account.look_up("bob").unwrap().code(), bob.code());
+    let share = |member| s.account.share(&s.space(), member);
+    assert!(share(s.account.me().unwrap()).is_err(), "with yourself");
+    share(bob.clone()).unwrap();
+    assert!(share(bob).is_err(), "twice");
+    assert!(s.account.revoke(&s.space(), "carol").is_err());
+    assert_eq!(s.space().epoch(), 1, "a failed revoke changes nothing");
+    assert!(s.account.create_space("a/b").is_err());
+}
+
+/// After Bob is added, a server that swaps his key for its own gains nothing.
+#[test]
+fn key_changes_use_the_public_key_from_when_the_member_was_added() {
+    let s = Setup::new();
+    let (bob, _) = (s.user("bob"), s.user("carol"));
+    let server = s.user("server");
+    s.share("bob");
+    s.share("carol");
+    let swap = "UPDATE users SET public = ?1 WHERE name = 'bob'";
+    let evil = server.me().unwrap().public;
+    s.db().execute(swap, [&evil]).unwrap();
+    s.revoke("carol");
+    s.put_indexed("a", b"1", "gas");
+    assert_eq!(search(&open(&bob, "owner/main"), "gas"), ["a"]);
+    // Someone adding Bob only now sees a code that isn't his.
+    let claimed = s.account.look_up("bob").unwrap();
+    assert_eq!(claimed.public, evil);
+    assert_ne!(claimed.code(), bob.me().unwrap().code());
+}
+
+#[test]
+fn rubbish_shared_by_a_stranger_does_not_lock_anyone_out() {
+    let s = Setup::new();
+    s.put("a", b"hello");
+    let mallory = s.user("mallory");
+    let target = s.account.look_up("owner").unwrap();
+    mallory
+        .share(&mallory.space(MAIN).unwrap(), target)
+        .unwrap();
+    assert_eq!(s.account.spaces().unwrap().readable.len(), 2);
+    s.db()
+        .execute("UPDATE members SET wrapped = x'00'", [])
+        .unwrap();
+    let spaces = s.account.spaces().unwrap();
+    assert_eq!(spaces.unreadable, ["mallory"]);
+    assert_eq!(spaces.readable.len(), 1);
+    assert_eq!(s.get("a").unwrap(), b"hello");
+}
+
+/// Known limit, see LEAKAGE.md. A later search for a word that is also in the old index sends
+/// old and new addresses together. Someone with the old key who watches the server learns the
+/// word, and then which new entries match it.
+#[test]
+fn known_leak_later_searches_label_new_entries_for_a_revoked_member() {
+    let s = Setup::new();
+    s.put_indexed("old", b"1", "gas");
+    let bob = s.user("bob");
+    s.share("bob");
+    let key = bob.space("owner/main").unwrap().keys[0].clone();
+    s.revoke("bob");
+    s.put_indexed("new", b"2", "gas");
+    let index = drive_core::mitra::Keys::new(&key);
+    let gas = index.addresses("gas", 1)[0];
+    let added = s.seen("seen_entries")[1];
+    assert!(
+        s.seen("seen_lookups").is_empty(),
+        "without a search, nothing"
+    );
+    s.search("gas");
+    assert_eq!(s.seen("seen_lookups"), [gas, added]);
 }
