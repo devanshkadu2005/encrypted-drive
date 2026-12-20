@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Encrypted Drive</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div id="progress" role="status" hidden></div>
+
+  <main id="login" hidden>
+    <form id="login-form">
+      <h1>Encrypted Drive</h1>
+      <p>Your files and their words are encrypted on this computer. The server can search them but not read them.</p>
+      <label>User name <input id="user" required autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+      <label>Password <input id="password" type="password" required minlength="12"></label>
+      <label id="again-row" hidden>Password again <input id="again" type="password"></label>
+      <p id="no-reset" class="warning" hidden>A forgotten password can't be reset. Without it, your files are lost.</p>
+      <label>Server <input id="server" required value="http://127.0.0.1:8080" spellcheck="false"></label>
+      <p class="error" role="alert"></p>
+      <button class="primary" id="login-button">Log in</button>
+      <button type="button" class="link" id="switch">Create an account</button>
+    </form>
+  </main>
+
+  <div id="app" hidden>
+    <nav aria-label="Spaces">
+      <h2>Spaces</h2>
+      <ul id="spaces"></ul>
+      <button id="new-space">New space</button>
+      <p id="unreadable" class="warning" hidden></p>
+      <button id="account"></button>
+    </nav>
+    <main>
+      <header>
+        <h1 id="title"></h1>
+        <button id="people">Share</button>
+        <button id="add-folder">Add folder</button>
+        <button id="add-files" class="primary">Add files</button>
+      </header>
+      <form id="search-form" role="search">
+        <input id="search" type="search" placeholder="Search inside your text files and emails" aria-label="Search">
+        <button>Search</button>
+      </form>
+      <p id="message" role="alert" hidden></p>
+      <p id="summary"></p>
+      <div id="scroll">
+        <table>
+          <thead><tr><th scope="col">Name</th><th scope="col">Size</th><th scope="col"><span class="hidden">Actions</span></th></tr></thead>
+          <tbody id="files"></tbody>
+        </table>
+        <button id="more" hidden></button>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="people-dialog" aria-labelledby="people-title">
+    <h2 id="people-title">Who can read this space</h2>
+    <ul id="members"></ul>
+    <form id="look-up">
+      <label>Share with <input id="share-user" required placeholder="User name" autocapitalize="none" spellcheck="false"></label>
+      <button>Find</button>
+    </form>
+    <section id="compare" hidden>
+      <p>The server says this is their code:</p>
+      <p id="code" class="code"></p>
+      <p>Ask them, in person or on a call, to open their account in this app and read theirs out. <strong>If the codes differ, the server is cheating. Don't share.</strong></p>
+      <p>They will be able to read every file in this space, and to find out which words files you deleted from it contained.</p>
+      <button id="share" class="primary">The codes match, share</button>
+    </section>
+    <p class="error" role="alert"></p>
+    <button class="close">Close</button>
+  </dialog>
+
+  <dialog id="account-dialog" aria-labelledby="account-title">
+    <h2 id="account-title">Your account</h2>
+    <p><span id="account-user"></span> on <span id="account-server"></span></p>
+    <p>Your code. Read it out to anyone who wants to share with you:</p>
+    <p id="my-code" class="code"></p>
+    <form id="password-form">
+      <label>Current password <input id="old" type="password" required></label>
+      <label>New password (at least 12 characters) <input id="new" type="password" required minlength="12"></label>
+      <label>New password again <input id="new-again" type="password" required></label>
+      <button>Change password</button>
+    </form>
+    <p class="error" role="alert"></p>
+    <button id="logout">Log out</button>
+    <button class="close">Close</button>
+  </dialog>
+
+  <dialog id="space-dialog" aria-labelledby="space-title">
+    <form id="space-form">
+      <h2 id="space-title">New space</h2>
+      <p>Share a space without sharing your other files.</p>
+      <label>Name <input id="space-name" required></label>
+      <p class="error" role="alert"></p>
+      <button class="primary">Create</button>
+      <button type="button" class="close">Cancel</button>
+    </form>
+  </dialog>
+
+  <dialog id="confirm-dialog">
+    <p id="question"></p>
+    <ul id="details"></ul>
+    <div class="row">
+      <button class="close" autofocus>Cancel</button>
+      <button id="yes" class="danger"></button>
+    </div>
+  </dialog>
+</body>
+</html>

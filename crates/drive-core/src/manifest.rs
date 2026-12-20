@@ -4,11 +4,15 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    crypto::{CHUNK, Key, open, pad, seal},
+    crypto::{CHUNK, Key, MIN_PADDED, open, pad, seal},
     mitra::{Address, Value},
 };
 
 pub type Id = [u8; 16];
+
+/// Smallest padded manifest. Small, because listing a space downloads every manifest. Enough
+/// for a file of one chunk with a name of about 130 bytes.
+const MIN_MANIFEST: usize = 256;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ChunkRef {
@@ -23,26 +27,51 @@ pub struct Manifest {
     pub name: String,
     pub size: u64,
     pub chunks: Vec<ChunkRef>,
-    /// Sorted words this version is indexed under. Empty if it is not searchable.
-    pub keywords: Vec<String>,
+    /// [`Words::hash`] of the words this version is indexed under.
+    pub words: [u8; 32],
+}
+
+/// The sorted words one version of a file is indexed under. Needed to change or delete the
+/// file, so they are stored apart from the manifest, and listing a space doesn't download them.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Words {
+    /// Empty if the file is not searchable.
+    pub mitra: Vec<String>,
     /// The same for the naive index.
-    pub naive_keywords: Vec<String>,
+    pub naive: Vec<String>,
+}
+
+impl Words {
+    pub fn hash(&self) -> Result<[u8; 32]> {
+        Ok(*blake3::hash(&postcard::to_stdvec(self)?).as_bytes())
+    }
+
+    pub fn seal(&self, meta: &Key, file: &Id, version: u64) -> Result<Vec<u8>> {
+        let mut plain = postcard::to_stdvec(self)?;
+        pad(&mut plain, MIN_PADDED);
+        Ok(seal(meta, &aad(b"words/v1", file, version), &plain))
+    }
+
+    pub fn open(meta: &Key, file: &Id, version: u64, sealed: &[u8]) -> Result<Self> {
+        let plain = open(meta, &aad(b"words/v1", file, version), sealed)?;
+        Ok(postcard::take_from_bytes(&plain)?.0)
+    }
 }
 
 /// Binds a manifest to its file and version, so the server can't swap them around.
-fn aad(file: &Id, version: u64) -> Vec<u8> {
-    [&b"manifest/v3"[..], file, &version.to_be_bytes()].concat()
+fn aad(kind: &[u8], file: &Id, version: u64) -> Vec<u8> {
+    [kind, file, &version.to_be_bytes()].concat()
 }
 
 impl Manifest {
     pub fn seal(&self, meta: &Key, file: &Id, version: u64) -> Result<Vec<u8>> {
         let mut plain = postcard::to_stdvec(self)?;
-        pad(&mut plain); // otherwise the length reveals the name's length
-        Ok(seal(meta, &aad(file, version), &plain))
+        pad(&mut plain, MIN_MANIFEST); // otherwise the length reveals the name's length
+        Ok(seal(meta, &aad(b"manifest/v4", file, version), &plain))
     }
 
     pub fn open(meta: &Key, file: &Id, version: u64, sealed: &[u8]) -> Result<Self> {
-        let plain = open(meta, &aad(file, version), sealed)?;
+        let plain = open(meta, &aad(b"manifest/v4", file, version), sealed)?;
         let (manifest, _padding) = postcard::take_from_bytes::<Self>(&plain)?;
         let want = manifest.size.div_ceil(CHUNK as u64).max(1);
         ensure!(
@@ -78,11 +107,12 @@ pub struct FileChange {
     pub name: [u8; 32],
     /// Version being replaced; 0 for a new file.
     pub expected_version: u64,
-    /// None deletes the file.
-    pub manifest: Option<Vec<u8>>,
+    /// The encrypted manifest and words. None deletes the file.
+    pub new: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-/// The encrypted counter table of one epoch. Version 0 means there is none yet.
+/// The encrypted counter table of one epoch. Version 0 means there is none yet. `sealed` is
+/// empty if the client said it already has this version.
 #[derive(Serialize, Deserialize, Default)]
 pub struct StoredCounters {
     pub version: u64,
@@ -97,6 +127,14 @@ pub struct StoredManifest {
     /// Whose key the manifest is encrypted with.
     pub epoch: u64,
     pub manifest: Vec<u8>,
+}
+
+/// Answer of `GET /spaces/{space}/words/{file}`.
+#[derive(Serialize, Deserialize)]
+pub struct StoredWords {
+    pub version: u64,
+    pub epoch: u64,
+    pub words: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -116,12 +154,21 @@ mod tests {
             name: "a.txt".into(),
             size: 3,
             chunks: vec![chunk],
-            keywords: vec!["pipeline".into()],
-            naive_keywords: vec![],
+            words: Words::default().hash().unwrap(),
         };
         let sealed = m.seal(&meta, &file, 1).unwrap();
         assert_eq!(Manifest::open(&meta, &file, 1, &sealed).unwrap(), m);
         assert!(Manifest::open(&meta, &file, 2, &sealed).is_err());
         assert!(Manifest::open(&meta, &random(), 1, &sealed).is_err());
+        assert!(Words::open(&meta, &file, 1, &sealed).is_err());
+
+        let words = Words {
+            mitra: vec!["pipeline".into()],
+            naive: vec![],
+        };
+        let sealed = words.seal(&meta, &file, 1).unwrap();
+        assert_eq!(Words::open(&meta, &file, 1, &sealed).unwrap(), words);
+        assert!(Words::open(&meta, &file, 2, &sealed).is_err());
+        assert!(Words::open(&meta, &random(), 1, &sealed).is_err());
     }
 }

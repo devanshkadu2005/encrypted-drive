@@ -9,7 +9,9 @@ use std::{
     fs::{self, File},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::Poll,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -19,14 +21,16 @@ use crate::{
 };
 use axum::{
     Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, Path as UrlPath, State},
+    body::{Body, Bytes, HttpBody},
+    extract::{DefaultBodyLimit, Path as UrlPath, Query, Request, State},
     http::StatusCode,
+    middleware::{self, Next},
+    response::Response,
     routing::{get, post, put},
 };
 use drive_core::{
     crypto::MAX_SEALED_CHUNK,
-    manifest::{Commit, Id, StoredCounters, StoredManifest},
+    manifest::{Commit, Id, StoredCounters, StoredManifest, StoredWords},
     mitra::{Address, Value},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
@@ -37,7 +41,7 @@ const MAX_BODY: usize = 64 * 1024 * 1024;
 /// How long an uploaded blob may wait for its commit before it counts as abandoned.
 const ABANDONED: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Bumped when stored data changes in a way old code or old data can't handle.
-const SCHEMA: i64 = 2;
+const SCHEMA: i64 = 3;
 
 #[derive(Default)]
 pub struct Options {
@@ -70,10 +74,15 @@ pub fn app(data: &Path, options: Options) -> anyhow::Result<Router> {
     );
     db.execute_batch(
         "PRAGMA journal_mode = WAL;
+         PRAGMA cache_size = -65536; -- 64 MiB: index addresses are random, so reads hit all of it
          CREATE TABLE IF NOT EXISTS manifests (
              space INTEGER NOT NULL, file BLOB NOT NULL, name BLOB NOT NULL,
              version INTEGER NOT NULL, epoch INTEGER NOT NULL, manifest BLOB NOT NULL,
              PRIMARY KEY (space, file), UNIQUE (space, name)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS words (
+             space INTEGER NOT NULL, file BLOB NOT NULL, words BLOB NOT NULL,
+             PRIMARY KEY (space, file)
          ) STRICT;
          CREATE TABLE IF NOT EXISTS blobs (
              id BLOB PRIMARY KEY, space INTEGER NOT NULL, created INTEGER NOT NULL,
@@ -125,6 +134,7 @@ pub fn app(data: &Path, options: Options) -> anyhow::Result<Router> {
     Ok(Router::new()
         .route("/spaces/{space}/chunks/{id}", chunks.get(get_chunk))
         .route("/spaces/{space}/manifests", get(list))
+        .route("/spaces/{space}/words/{file}", get(get_words))
         .route("/spaces/{space}/commit", post(commit))
         .route(
             "/spaces/{space}/counters/{epoch}",
@@ -135,7 +145,59 @@ pub fn app(data: &Path, options: Options) -> anyhow::Result<Router> {
         .merge(spaces::router())
         .merge(accounts::router())
         .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(middleware::from_fn(read_to_the_end))
         .with_state(store))
+}
+
+/// How long a refused client may take to finish sending.
+const REFUSED: Duration = Duration::from_secs(10);
+
+/// If a request is refused before its body was read, read and forget the rest. Otherwise the
+/// connection closes while the client is still sending, and it may never see the answer.
+async fn read_to_the_end(request: Request, next: Next) -> Response {
+    let (head, body) = request.into_parts();
+    let body = SharedBody(Arc::new(Mutex::new(body)));
+    let mut rest = body.clone();
+    let response = next.run(Request::from_parts(head, Body::new(body))).await;
+    let mut left = MAX_BODY;
+    let finish = std::future::poll_fn(|cx| {
+        while let Poll::Ready(frame) = Pin::new(&mut rest).poll_frame(cx) {
+            let Some(Ok(frame)) = frame else {
+                return Poll::Ready(());
+            };
+            let len = frame.data_ref().map_or(0, Bytes::len);
+            match left.checked_sub(len) {
+                Some(less) => left = less,
+                None => return Poll::Ready(()),
+            }
+        }
+        Poll::Pending
+    });
+    let _ = tokio::time::timeout(REFUSED, finish).await;
+    response
+}
+
+#[derive(Clone)]
+struct SharedBody(Arc<Mutex<Body>>);
+
+impl HttpBody for SharedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+        Pin::new(&mut *self.0.lock().unwrap()).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.lock().unwrap().is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.0.lock().unwrap().size_hint()
+    }
 }
 
 async fn put_chunk(
@@ -190,6 +252,20 @@ async fn list(State(s): Shared, access: Reader) -> Reply<Vec<u8>> {
     .await
 }
 
+/// Only for changing files, so members don't need it.
+async fn get_words(
+    State(s): Shared,
+    access: Writer,
+    UrlPath((_, file)): UrlPath<(String, String)>,
+) -> Reply<Vec<u8>> {
+    let file = parse_hex(&file)?;
+    blocking(move || {
+        let words = s.words(access.space, &file).map_err(internal)?;
+        postcard::to_stdvec(&words.ok_or(StatusCode::NOT_FOUND)?).map_err(internal)
+    })
+    .await
+}
+
 async fn naive_search(
     State(s): Shared,
     access: Reader,
@@ -212,13 +288,21 @@ async fn search(State(s): Shared, access: Reader, body: Bytes) -> Reply<Vec<u8>>
     .await
 }
 
+#[derive(serde::Deserialize)]
+struct Known {
+    /// The version the client already has.
+    #[serde(default)]
+    known: i64,
+}
+
 async fn get_counters(
     State(s): Shared,
     access: Reader,
     UrlPath((_, epoch)): UrlPath<(String, i64)>,
+    Query(Known { known }): Query<Known>,
 ) -> Reply<Vec<u8>> {
     blocking(move || {
-        let counters = s.counters(access.space, epoch).map_err(internal)?;
+        let counters = s.counters(access.space, epoch, known).map_err(internal)?;
         postcard::to_stdvec(&counters).map_err(internal)
     })
     .await
@@ -309,6 +393,22 @@ impl Store {
         rows.collect()
     }
 
+    fn words(&self, space: i64, file: &Id) -> rusqlite::Result<Option<StoredWords>> {
+        let db = self.db.lock().unwrap();
+        db.prepare_cached(
+            "SELECT version, epoch, words FROM manifests JOIN words USING (space, file)
+             WHERE space = ?1 AND file = ?2",
+        )?
+        .query_row((space, file), |r| {
+            Ok(StoredWords {
+                version: r.get::<_, i64>(0)? as u64,
+                epoch: r.get::<_, i64>(1)? as u64,
+                words: r.get(2)?,
+            })
+        })
+        .optional()
+    }
+
     fn naive_search(&self, space: i64, token: &[u8; 32]) -> rusqlite::Result<Vec<Id>> {
         let db = self.db.lock().unwrap();
         if self.curious {
@@ -343,11 +443,12 @@ impl Store {
             .collect()
     }
 
-    fn counters(&self, space: i64, epoch: i64) -> rusqlite::Result<StoredCounters> {
+    fn counters(&self, space: i64, epoch: i64, known: i64) -> rusqlite::Result<StoredCounters> {
         let db = self.db.lock().unwrap();
         let row = db.query_row(
-            "SELECT version, sealed FROM counters WHERE space = ?1 AND epoch = ?2",
-            (space, epoch),
+            "SELECT version, CASE version WHEN ?3 THEN x'' ELSE sealed END FROM counters
+             WHERE space = ?1 AND epoch = ?2",
+            (space, epoch, known),
             |r| {
                 Ok(StoredCounters {
                     version: r.get::<_, i64>(0)? as u64,
@@ -414,15 +515,15 @@ impl Store {
             if current as u64 != change.expected_version {
                 return Ok(Err(Refused::Conflict));
             }
-            let changed = match &change.manifest {
+            let changed = match &change.new {
                 // Does nothing if another device has just created a file with this name.
-                Some(manifest) if current == 0 => tx
+                Some((manifest, _)) if current == 0 => tx
                     .prepare_cached(
                         "INSERT INTO manifests (space, file, name, version, epoch, manifest)
                          VALUES (?1, ?2, ?3, 1, ?4, ?5) ON CONFLICT DO NOTHING",
                     )?
                     .execute((space, change.file, change.name, epoch, manifest))?,
-                Some(manifest) => tx
+                Some((manifest, _)) => tx
                     .prepare_cached(
                         "UPDATE manifests SET version = version + 1, epoch = ?3, manifest = ?4
                          WHERE space = ?1 AND file = ?2",
@@ -435,6 +536,16 @@ impl Store {
             if changed != 1 {
                 return Ok(Err(Refused::Conflict));
             }
+            match &change.new {
+                Some((_, words)) => tx
+                    .prepare_cached(
+                        "INSERT OR REPLACE INTO words (space, file, words) VALUES (?1, ?2, ?3)",
+                    )?
+                    .execute((space, change.file, words))?,
+                None => tx
+                    .prepare_cached("DELETE FROM words WHERE space = ?1 AND file = ?2")?
+                    .execute((space, change.file))?,
+            };
         }
         for blob in &c.add {
             let changed = tx

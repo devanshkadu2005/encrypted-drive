@@ -7,7 +7,8 @@ Design-time list. Each row gets a measured number or a test when its milestone l
 |---|---|
 | File size, rounded | Full 1 MiB chunks plus a last chunk padded to a power of two (minimum 4 KiB) |
 | File structure | Which blobs make up a version, and version numbers |
-| Manifest size, rounded | Padded to a power of two (minimum 4 KiB). Grows with the number of chunks and the length of the name |
+| Manifest size, rounded | Padded to a power of two (minimum 256 bytes). Grows with the number of chunks and the length of the name |
+| Number of keywords per file, rounded | Each file's word list is stored apart from its manifest, padded to a power of two (minimum 4 KiB) |
 | Index size | One entry per keyword per add or delete. It never shrinks, because v1 has no clean-up |
 | Accounts | User names, when each device logged in, and which data belongs to whom |
 | Reused file names | A name that is deleted and created again gets the same tag |
@@ -22,6 +23,7 @@ Design-time list. Each row gets a measured number or a test when its milestone l
 | Vocabulary size, rounded | The counter table is padded to a power of two |
 | New blobs | Which blobs belong to which upload |
 | Changed chunk positions | An edit re-uploads only the changed chunks |
+| Whether an edit changed the words | The client asks for a file's old word list only if the words differ |
 | Timing | When each upload, download, edit and delete happens |
 
 ## To the server: on search
@@ -80,4 +82,4 @@ What this means:
 ## Rule: a counter is never used twice
 Two index entries with the same word and counter would share an address, telling the server that two files contain the same word. The server sees entries even when it rejects an upload. So the client first claims counters on the server, and only then sends entries. Failed uploads leave gaps, which searches skip.
 
-**Known gap:** restoring the server from an old backup would roll the counters back, and the next upload would reuse them. Don't restore a backup without re-indexing into a new space.
+**Known gap:** restoring the server from an old backup would roll the counters back, and the next upload would reuse them. A client that is running at that moment notices and stops; a newly started one can't. Don't restore a backup without re-indexing into a new space.

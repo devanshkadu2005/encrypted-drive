@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use drive_core::{
     account::{self, Account},
-    client::{Change, Client},
+    client::{Change, Client, printable, walk},
     keywords,
     space::{MAIN, Space},
 };
@@ -171,17 +171,17 @@ fn main() -> Result<()> {
                     .to_str()
                     .with_context(|| format!("{path:?} is not valid Unicode"))?
                     .replace('\\', "/");
-                // ponytail: reads a searchable file whole; stream it if huge text files matter.
-                let keywords = match keywords::supports(&path) && !no_index {
-                    true => keywords::of_file(&path, &fs::read(&path)?),
-                    false => BTreeSet::new(),
-                };
-                Ok(Change::Put {
-                    name,
-                    path,
-                    keywords,
-                    naive: naive_index,
-                })
+                let mut change = Change::put(name, path)?;
+                if let Change::Put {
+                    keywords, naive, ..
+                } = &mut change
+                {
+                    *naive = naive_index;
+                    if no_index {
+                        keywords.clear();
+                    }
+                }
+                Ok(change)
             });
             let done = client.apply(&mut files, changes)?;
             println!(
@@ -266,28 +266,6 @@ fn share(account: &Account, space: &Space, user: &str) -> Result<()> {
     account.share(space, member)
 }
 
-/// In a shared space someone else picks the file names. They must not control this terminal.
-fn printable(name: &str) -> String {
-    name.replace(char::is_control, "\u{fffd}")
-}
-
-/// Every file in `paths`, looking inside folders. Sorted, so runs are repeatable.
-fn walk(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for path in paths {
-        if path.is_dir() {
-            let entries: std::io::Result<Vec<_>> =
-                fs::read_dir(path)?.map(|e| Ok(e?.path())).collect();
-            let mut entries = entries?;
-            entries.sort();
-            files.extend(walk(&entries)?);
-        } else {
-            files.push(path.clone());
-        }
-    }
-    Ok(files)
-}
-
 /// Asks on the terminal without showing the input. In scripts, reads a line instead.
 fn password(prompt: &str) -> Result<String> {
     if stdin().is_terminal() {
@@ -312,7 +290,7 @@ fn check_logged_out(path: &Path) -> Result<()> {
 }
 
 // ponytail: protected only by file permissions, like an SSH key without a passphrase.
-// The desktop app (M6) can use the system keychain.
+// The desktop app uses the system keychain.
 fn save(path: &Path, account: &Account) -> Result<()> {
     let tmp = path.with_extension("key-tmp");
     let _ = fs::remove_file(&tmp); // left by a crash; a new file gets the right permissions
