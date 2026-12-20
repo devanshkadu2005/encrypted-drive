@@ -15,7 +15,7 @@ use axum::{extract::Request, http::StatusCode, middleware, response::IntoRespons
 use drive_core::{
     account::{self, Account, Hello},
     client::{Change, Client, Files, Summary},
-    crypto::{CHUNK, SpaceKey, random},
+    crypto::{CHUNK, MAX_SEALED_CHUNK, SpaceKey, random},
     keywords,
     manifest::{Commit, StoredCounters},
     space::{MAIN, Space},
@@ -512,6 +512,67 @@ fn parallel_uploads_never_reuse_an_address() {
     assert_eq!(BTreeSet::from_iter(&seen).len(), 60);
 }
 
+/// Closing the connection on an unread body would hide the reason from the client.
+#[test]
+fn a_refused_upload_gets_the_reason() {
+    let s = Setup::new();
+    let path = format!("{}/chunks/{}", s.root(), hex::encode([9; 16]));
+    for _ in 0..30 {
+        assert_eq!(s.status("PUT", &path, None, &data(CHUNK)), 401);
+    }
+    let too_big = data(MAX_SEALED_CHUNK + 1);
+    assert_eq!(s.status("PUT", &path, Some(s.account.token), &too_big), 413);
+}
+
+/// Otherwise the client would hold a full-text index already, and Mitra would be pointless.
+#[test]
+fn listing_does_not_download_the_keywords() {
+    let s = Setup::new();
+    let text: String = (0..5000).map(|i| format!("word{i} ")).collect();
+    s.put_indexed("a", b"1", &text);
+    let sealed: i64 = s
+        .db()
+        .query_row("SELECT length(manifest) FROM manifests", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sealed, 256 + 24 + 16);
+    let client = s.client();
+    let files = client.list().unwrap();
+    assert_eq!(client.words(&files["a"]).unwrap().mitra.len(), 5000);
+
+    // Keywords of a version this client hasn't seen must not be mixed up with the old ones.
+    s.put_indexed("a", b"2", "gas");
+    let error = client.words(&files["a"]).unwrap_err();
+    assert!(error.to_string().contains("changed by another"), "{error}");
+}
+
+#[test]
+fn a_client_keeps_its_counter_table_until_it_changes() {
+    let s = Setup::new();
+    s.put_indexed("a", b"1", "gas");
+    let client = s.client();
+    assert_eq!(search(&client, "gas"), ["a"]);
+    // Damage the stored table: a client that has this version doesn't ask for it again.
+    let set = |sql: &str| assert_eq!(s.db().execute(sql, []).unwrap(), 1);
+    let sealed: Vec<u8> = s
+        .db()
+        .query_row("SELECT sealed FROM counters", [], |r| r.get(0))
+        .unwrap();
+    set("UPDATE counters SET sealed = x'00'");
+    assert_eq!(search(&client, "gas"), ["a"]);
+    let update = "UPDATE counters SET sealed = ?1";
+    s.db().execute(update, [&sealed]).unwrap();
+
+    // Another device uploads, and this one notices.
+    s.put_indexed("b", b"2", "gas");
+    assert_eq!(search(&client, "gas"), ["a", "b"]);
+
+    // A server restored from a backup would make it use counters twice, so it stops.
+    set("UPDATE counters SET version = version - 1");
+    let files = client.list().unwrap();
+    let error = client.search(&files, &["gas".into()]).unwrap_err();
+    assert!(error.to_string().contains("older data"), "{error}");
+}
+
 /// Forward privacy: what a search reveals says nothing about files added later.
 #[test]
 fn new_entries_cannot_be_linked_to_earlier_searches() {
@@ -569,7 +630,10 @@ fn crashing_history(seed: u64, steps: usize) {
         assert_eq!(stored as usize, files.len(), "a file is stored twice");
         let now: BTreeMap<_, BTreeSet<_>> = files
             .iter()
-            .map(|(name, f)| (name.clone(), f.manifest.keywords.iter().cloned().collect()))
+            .map(|(name, f)| {
+                let words = reader.words(f).unwrap().mitra;
+                (name.clone(), words.into_iter().collect())
+            })
             .collect();
         let same = |plain: &BTreeMap<String, BTreeSet<&str>>| {
             let owned = |words: &BTreeSet<&str>| words.iter().map(|w| w.to_string()).collect();
@@ -735,6 +799,7 @@ fn every_data_route_needs_a_login() {
         ("PUT", format!("{root}/chunks/{id}")),
         ("GET", format!("{root}/chunks/{id}")),
         ("GET", format!("{root}/manifests")),
+        ("GET", format!("{root}/words/{id}")),
         ("POST", format!("{root}/commit")),
         ("GET", format!("{root}/counters/1")),
         ("POST", format!("{root}/counters/1")),
@@ -903,6 +968,7 @@ fn a_member_can_read_and_search_but_not_write() {
 
     // The server refuses too, whatever the client does.
     let root = s.root();
+    let file = hex::encode(files["a"].id);
     let commit = postcard::to_stdvec(&Commit::default()).unwrap();
     let claim = postcard::to_stdvec(&StoredCounters::default()).unwrap();
     for (method, path, body) in [
@@ -913,6 +979,7 @@ fn a_member_can_read_and_search_but_not_write() {
         ),
         ("POST", format!("{root}/commit"), &commit),
         ("POST", format!("{root}/counters/1"), &claim),
+        ("GET", format!("{root}/words/{file}"), &vec![]),
     ] {
         assert_eq!(
             s.status(method, &path, Some(bob.token), body),
@@ -1044,7 +1111,7 @@ fn a_revoked_member_with_a_full_server_copy_reads_nothing_new() {
     };
     let old_rows: BTreeSet<_> = known.difference(&before).cloned().collect();
     let new_rows: BTreeSet<_> = after.difference(&known).cloned().collect();
-    // The method works: it finds the old manifest and the old chunk.
+    // The method works: it finds the old file's words and the old chunk.
     assert_eq!(readable(&old_rows, &[b"pipeline"]), 1);
     assert_eq!(readable(&old_rows, &[b"old secret"]), 1);
     let current = &s.space().keys[1];

@@ -15,12 +15,13 @@ blake3 = "1.8.9"
 clap = { version = "4.6.10", features = ["derive"] }
 drive-core = { path = "../drive-core" }
 hex = "0.4.3"
+http-body = "1"
 opaque-ke = "4.0.1"
 postcard = { version = "1.1.3", features = ["use-std"] }
 rand = { version = "0.8", default-features = false, features = ["getrandom"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = "1.0.230"
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "time"] }
 
 [dev-dependencies]
 blake3 = "1.8.9"

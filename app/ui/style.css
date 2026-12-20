@@ -1,0 +1,74 @@
+:root {
+  color-scheme: light dark;
+  --back: light-dark(#f4f5f3, #171a18);
+  --card: light-dark(#ffffff, #1f2321);
+  --line: light-dark(#d9ddd8, #363c38);
+  --text: light-dark(#1b211d, #e6eae7);
+  --dim: light-dark(#5b655e, #9aa69e);
+  --accent: light-dark(#1c6b48, #6cc79b);
+  --on-accent: light-dark(#ffffff, #0f1a14);
+  --danger: light-dark(#a4261d, #f0877e);
+  --chosen: light-dark(#e2ece6, #2a3630);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; height: 100vh; background: var(--back); color: var(--text); font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+h1, h2 { margin: 0; line-height: 1.25; font-weight: 600; }
+h1 { font-size: 20px; }
+h2 { font-size: 15px; }
+p { margin: 0; }
+ul { margin: 0; padding: 0; list-style: none; }
+label { display: grid; gap: 4px; color: var(--dim); }
+input, button { font: inherit; color: var(--text); background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 7px 12px; }
+input { width: 100%; }
+button { cursor: pointer; white-space: nowrap; }
+button:hover { border-color: var(--dim); }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.danger { color: var(--danger); border-color: var(--danger); }
+.link { border: 0; background: none; color: var(--accent); }
+.error { color: var(--danger); }
+.error:empty { display: none; }
+.warning { color: var(--danger); }
+.code { font: 600 18px/1.4 Consolas, ui-monospace, monospace; letter-spacing: .04em; user-select: text; }
+.hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+#progress { position: fixed; inset: auto 16px 16px auto; z-index: 1; padding: 8px 14px; border-radius: 6px; background: var(--text); color: var(--back); }
+
+#login { height: 100%; display: grid; place-items: center; padding: 16px; overflow: auto; }
+#login form { display: grid; gap: 14px; width: min(360px, 100%); }
+
+#app { display: grid; grid-template-columns: 210px minmax(0, 1fr); height: 100%; }
+nav { display: flex; flex-direction: column; gap: 10px; padding: 18px 12px; border-right: 1px solid var(--line); overflow: auto; }
+nav h2 { padding: 0 10px; }
+#spaces button { width: 100%; border: 0; background: none; text-align: left; overflow: hidden; text-overflow: ellipsis; }
+#spaces button:hover { background: var(--chosen); }
+#spaces button[aria-current] { background: var(--chosen); font-weight: 600; }
+#spaces small { display: block; color: var(--dim); font-weight: 400; overflow: hidden; text-overflow: ellipsis; }
+#account { margin-top: auto; overflow: hidden; text-overflow: ellipsis; }
+
+#app > main { display: flex; flex-direction: column; gap: 12px; padding: 18px 20px 0; min-height: 0; }
+header { display: flex; gap: 8px; align-items: center; }
+header h1 { margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#search-form { display: flex; gap: 8px; }
+#message { padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); }
+#message.error { border-color: var(--danger); }
+#summary { color: var(--dim); }
+#scroll { flex: 1; overflow: auto; margin-bottom: 16px; }
+table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+th { position: sticky; top: 0; background: var(--back); color: var(--dim); font-weight: 400; text-align: left; }
+th, td { padding: 6px 8px; border-bottom: 1px solid var(--line); }
+th:nth-child(2), td:nth-child(2) { width: 100px; text-align: right; font-variant-numeric: tabular-nums; }
+th:nth-child(3), td:nth-child(3) { width: 190px; text-align: right; }
+td:first-child { overflow-wrap: anywhere; user-select: text; }
+td button { padding: 3px 9px; margin-left: 4px; }
+#more { margin: 10px 0; }
+
+dialog { width: min(460px, calc(100vw - 40px)); padding: 22px; border: 1px solid var(--line); border-radius: 10px; background: var(--back); color: var(--text); }
+dialog::backdrop { background: rgb(0 0 0 / .45); }
+dialog[open], dialog form, #compare { display: grid; gap: 12px; }
+dialog > button, dialog form > button, #compare > button { justify-self: start; }
+#members li { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; }
+#details { max-height: 180px; overflow: auto; color: var(--dim); overflow-wrap: anywhere; }
+.row { display: flex; gap: 8px; }

@@ -8,3 +8,4 @@ __pycache__/
 *.key
 *.key-tmp
 /server-data/
+/app/gen/

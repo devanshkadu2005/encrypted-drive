@@ -5,15 +5,20 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     account::Account,
-    crypto::{CHUNK, Key, MAX_SEALED_CHUNK, naive_token, open, pad, random, seal},
+    crypto::{CHUNK, Key, MAX_SEALED_CHUNK, MIN_PADDED, naive_token, open, pad, random, seal},
     http::Http,
-    manifest::{ChunkRef, Commit, FileChange, Id, Manifest, StoredCounters, StoredManifest},
+    keywords,
+    manifest::{
+        ChunkRef, Commit, FileChange, Id, Manifest, StoredCounters, StoredManifest, StoredWords,
+        Words,
+    },
     mitra::{self, Address, Op, Value},
     space::Space,
 };
@@ -39,6 +44,8 @@ struct Epoch {
     names: Key,
     naive: Key,
     mitra: mitra::Keys,
+    /// The latest counter table seen, so that it is only downloaded again after a change.
+    counters: Mutex<(u64, Arc<mitra::Counters>)>,
 }
 
 pub struct RemoteFile {
@@ -62,6 +69,26 @@ pub enum Change {
     Remove {
         name: String,
     },
+}
+
+impl Change {
+    /// Upload `path` as `name`, searchable if it is text.
+    pub fn put(name: String, path: PathBuf) -> Result<Self> {
+        // ponytail: reads a searchable file whole; stream it if huge text files matter.
+        let keywords = match keywords::supports(&path) {
+            true => {
+                let bytes = fs::read(&path).with_context(|| format!("can't read {path:?}"))?;
+                keywords::of_file(&path, &bytes)
+            }
+            false => BTreeSet::new(),
+        };
+        Ok(Self::Put {
+            name,
+            path,
+            keywords,
+            naive: false,
+        })
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -88,6 +115,7 @@ impl Client {
             names: key.names(),
             naive: key.naive_search(),
             mitra: mitra::Keys::new(key),
+            counters: Mutex::default(),
         });
         Ok(Self {
             http: Http::new(&account.server, Some(account.token))?,
@@ -108,16 +136,14 @@ impl Client {
     }
 
     // ponytail: downloads all manifests each call; page or cache them once that is slow.
+    /// Keywords are not included, or every listing would download a full-text index.
     pub fn list(&self) -> Result<Files> {
         let path = format!("{}/manifests", self.root);
         let body = self.http.get(&path, u64::MAX)?;
         let mut files = HashMap::new();
         for s in postcard::from_bytes::<Vec<StoredManifest>>(&body)? {
-            let index = (s.epoch as usize).checked_sub(1);
-            let epoch = index
-                .and_then(|i| self.epochs.get(i))
-                .context("the space's keys have just changed; try again")?;
-            let manifest = Manifest::open(&epoch.meta, &s.file, s.version, &s.manifest)?;
+            let manifest =
+                Manifest::open(&self.epoch(s.epoch)?.meta, &s.file, s.version, &s.manifest)?;
             let file = RemoteFile {
                 id: s.file,
                 version: s.version,
@@ -126,6 +152,25 @@ impl Client {
             files.insert(file.manifest.name.clone(), file);
         }
         Ok(files)
+    }
+
+    fn epoch(&self, number: u64) -> Result<&Epoch> {
+        let index = (number as usize).checked_sub(1);
+        index
+            .and_then(|i| self.epochs.get(i))
+            .context("the space's keys have just changed; try again")
+    }
+
+    /// The words a file is indexed under.
+    pub fn words(&self, file: &RemoteFile) -> Result<Words> {
+        let path = format!("{}/words/{}", self.root, hex::encode(file.id));
+        let stored: StoredWords = postcard::from_bytes(&self.http.get(&path, u64::MAX)?)?;
+        ensure!(
+            stored.version == file.version,
+            "a file was changed by another upload at the same time; try again"
+        );
+        let meta = &self.epoch(stored.epoch)?.meta;
+        Words::open(meta, &file.id, file.version, &stored.words)
     }
 
     /// Apply changes in order. `files` comes from [`Client::list`] and is kept up to date.
@@ -158,11 +203,12 @@ impl Client {
                     keywords,
                     naive,
                 } => {
-                    let keywords = Vec::from_iter(keywords);
-                    let words = match naive {
-                        true => (vec![], keywords),
-                        false => (keywords, vec![]),
+                    let mut words = Words::default();
+                    let list = match naive {
+                        true => &mut words.naive,
+                        false => &mut words.mitra,
                     };
+                    list.extend(keywords);
                     self.prepare_put(files, &mut batch, &mut summary, name, &path, words)?;
                 }
                 Change::Remove { name } => {
@@ -171,12 +217,12 @@ impl Client {
                         .with_context(|| format!("no file named {name}"))?;
                     let blobs = old.manifest.chunks.iter().map(|c| c.blob);
                     batch.commit.delete.extend(blobs);
-                    self.index(&mut batch, old.id, Some(&old.manifest), None);
+                    self.index(&mut batch, old.id, &self.words(old)?, &Words::default());
                     batch.commit.files.push(FileChange {
                         file: old.id,
                         name: self.name_tag(&name),
                         expected_version: old.version,
-                        manifest: None,
+                        new: None,
                     });
                     batch.after.insert(name, None);
                 }
@@ -193,7 +239,7 @@ impl Client {
         summary: &mut Summary,
         name: String,
         path: &Path,
-        (keywords, naive_keywords): (Vec<String>, Vec<String>),
+        words: Words,
     ) -> Result<()> {
         let old = files.get(&name);
         // Each old blob is reused at most once. Otherwise repeated chunks would end up
@@ -211,24 +257,31 @@ impl Client {
             name: name.clone(),
             size,
             chunks,
-            keywords,
-            naive_keywords,
+            words: words.hash()?,
         };
         if old.is_some_and(|f| f.manifest == manifest) {
             return Ok(());
         }
         let (id, expected_version) = old.map_or_else(|| (random(), 0), |f| (f.id, f.version));
         let version = expected_version + 1;
-        self.index(batch, id, old.map(|f| &f.manifest), Some(&manifest));
+        match old {
+            // ponytail: one request per file; ask for many at once if big edits get slow.
+            Some(old) if old.manifest.words != manifest.words => {
+                self.index(batch, id, &self.words(old)?, &words);
+            }
+            Some(_) => {}
+            None => self.index(batch, id, &Words::default(), &words),
+        }
         let unused = reusable.into_values().flatten().map(|c| c.blob);
         batch.commit.delete.extend(unused);
         let sealed = manifest.seal(&self.current().meta, &id, version)?;
-        batch.bytes += sealed.len();
+        let words = words.seal(&self.current().meta, &id, version)?;
+        batch.bytes += sealed.len() + words.len();
         batch.commit.files.push(FileChange {
             file: id,
             name: self.name_tag(&name),
             expected_version,
-            manifest: Some(sealed),
+            new: Some((sealed, words)),
         });
         let file = RemoteFile {
             id,
@@ -264,7 +317,7 @@ impl Client {
             if let Some(c) = reusable.get_mut(&hash).and_then(Vec::pop) {
                 chunks.push(c.clone());
             } else {
-                pad(&mut plain);
+                pad(&mut plain, MIN_PADDED);
                 let (blob, key) = (random(), random());
                 let path = format!("{}/chunks/{}", self.root, hex::encode(blob));
                 self.http.put(&path, &seal(&key, &blob, &plain))?;
@@ -279,20 +332,20 @@ impl Client {
     }
 
     /// Queue index updates for the words that differ between two versions of a file.
-    fn index(&self, batch: &mut Batch, id: Id, old: Option<&Manifest>, new: Option<&Manifest>) {
-        let diff = |words: fn(&Manifest) -> &Vec<String>| {
-            let before: BTreeSet<_> = old.into_iter().flat_map(words).collect();
-            let after: BTreeSet<_> = new.into_iter().flat_map(words).collect();
+    fn index(&self, batch: &mut Batch, id: Id, old: &Words, new: &Words) {
+        let diff = |words: fn(&Words) -> &Vec<String>| {
+            let before = BTreeSet::from_iter(words(old));
+            let after = BTreeSet::from_iter(words(new));
             let added: Vec<_> = after.difference(&before).map(|w| w.to_string()).collect();
             let dropped: Vec<_> = before.difference(&after).map(|w| w.to_string()).collect();
             (added, dropped)
         };
-        let (added, dropped) = diff(|m| &m.keywords);
+        let (added, dropped) = diff(|w| &w.mitra);
         let updates = &mut batch.updates;
         updates.extend(added.into_iter().map(|w| (w, id, Op::Add)));
         updates.extend(dropped.into_iter().map(|w| (w, id, Op::Delete)));
 
-        let (added, dropped) = diff(|m| &m.naive_keywords);
+        let (added, dropped) = diff(|w| &w.naive);
         let token = |e: &Epoch, w: &String| (naive_token(&e.naive, w), id);
         let added = added.iter().map(|w| token(self.current(), w));
         batch.commit.naive_add.extend(added);
@@ -340,7 +393,8 @@ impl Client {
         }
         let (epoch, mitra) = (self.epochs.len(), &self.current().mitra);
         for _ in 0..100 {
-            let (old_version, mut counters) = self.counters(epoch, mitra)?;
+            let (old_version, counters) = self.counters(epoch, self.current())?;
+            let mut counters = mitra::Counters::clone(&counters);
             let entries = updates
                 .iter()
                 .map(|(word, file, op)| {
@@ -355,27 +409,38 @@ impl Client {
             };
             let path = format!("{}/counters/{epoch}", self.root);
             if self.http.post(&path, &postcard::to_stdvec(&claim)?)? {
+                *self.current().counters.lock().unwrap() = (version, Arc::new(counters));
                 return Ok(entries);
             }
         }
         bail!("too many uploads at the same time; try again")
     }
 
-    fn counters(&self, epoch: usize, keys: &mitra::Keys) -> Result<(u64, mitra::Counters)> {
-        let path = format!("{}/counters/{epoch}", self.root);
+    fn counters(&self, number: usize, epoch: &Epoch) -> Result<(u64, Arc<mitra::Counters>)> {
+        let known = epoch.counters.lock().unwrap().clone();
+        let path = format!("{}/counters/{number}?known={}", self.root, known.0);
         let stored: StoredCounters = postcard::from_bytes(&self.http.get(&path, u64::MAX)?)?;
-        let counters = match stored.version {
-            0 => mitra::Counters::default(),
-            v => keys.open_counters(v, &stored.sealed)?,
-        };
-        Ok((stored.version, counters))
+        if stored.version == known.0 {
+            return Ok(known);
+        }
+        // Going on would use counters a second time.
+        ensure!(
+            stored.version > known.0,
+            "the server went back to older data"
+        );
+        let counters = epoch.mitra.open_counters(stored.version, &stored.sealed)?;
+        let new = (stored.version, Arc::new(counters));
+        let mut latest = epoch.counters.lock().unwrap();
+        if latest.0 < new.0 {
+            *latest = new.clone();
+        }
+        Ok(new)
     }
 
     /// Names of the files containing each word, through Mitra.
     pub fn search(&self, files: &Files, words: &[String]) -> Result<Vec<Vec<String>>> {
-        // ponytail: old tables never change, so cache them if fetching one per epoch gets slow.
         let epochs = (1..).zip(&self.epochs);
-        let counters = epochs.map(|(n, e)| Ok((&e.mitra, self.counters(n, &e.mitra)?.1)));
+        let counters = epochs.map(|(n, e)| Ok((&e.mitra, self.counters(n, e)?.1)));
         let counters: Vec<_> = counters.collect::<Result<_>>()?;
         let search = |word: &String| {
             let word = word.to_lowercase();
@@ -439,6 +504,33 @@ impl Client {
         output.sync_all()?;
         Ok(())
     }
+}
+
+/// Every file in `paths`, looking inside folders. Sorted, so runs are repeatable.
+pub fn walk(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            let entries: std::io::Result<Vec<_>> =
+                fs::read_dir(path)?.map(|e| Ok(e?.path())).collect();
+            let mut entries = entries?;
+            entries.sort();
+            files.extend(walk(&entries)?);
+        } else {
+            files.push(path.clone());
+        }
+    }
+    Ok(files)
+}
+
+/// In a shared space someone else picks the file names. They must not control a terminal, or
+/// use right-to-left marks to make `exe.txt` out of `txt.exe`.
+pub fn printable(name: &str) -> String {
+    let tricky = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    name.replace(tricky, "\u{fffd}")
 }
 
 fn names(files: &Files, hits: &BTreeSet<Id>) -> Vec<String> {
