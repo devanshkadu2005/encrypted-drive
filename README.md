@@ -1,11 +1,55 @@
 # encrypted-drive
 
-An end-to-end encrypted drive whose server can search your files without learning the words you search for, plus the attacks that show what it still leaks.
+An end-to-end encrypted drive whose server can search your files without being told the words, plus attacks that show what it can still work out.
 
-**Status: M6.** Accounts, encrypted upload, download, delete, search, sharing and revoking work in a desktop app and from the command line. Search uses [Mitra](crates/drive-core/src/mitra.rs) (CCS 2018). A deliberately weak search is kept behind `--naive-index` so the [attack lab](attack-lab/README.md) can compare them.
+Accounts, upload, download, delete, search, sharing and revoking work in a desktop app and from the command line. Search uses [Mitra](crates/drive-core/src/mitra.rs), a scheme from a [2018 paper](https://obj.umiacs.umd.edu/acm_ccs18/Papamanthou_paper_CCS18.pdf).
 
-**Is searching on the server worth it?** For one person's files, no: [the benchmarks](BENCHMARKS.md) show that downloading an encrypted index and searching it on your own device is faster, sends less and leaks less. With 100,000 emails Mitra needs half the download, but each search takes longer and tells the server more.
+**This is unaudited student work. Don't trust it with files you can't afford to leak or lose.**
 
+## See it work
+[90-second video](video/demo.mp4). Its screens are redrawn; the results come from `make demo` and the attack lab.
+
+```
+make demo
+```
+It needs Rust, Python 3 and `make`. Cargo fetches the Rust packages; there is no email archive to download. Without `make`, run `cargo build --release` and then `python attack-lab/demo.py`. In about a minute after building, it stores 1,000 made-up emails, checks that none of their words can be read in the server's files, searches, attacks the search, and revokes a user.
+
+## Does it hold up?
+The server is assumed to run the right program but record everything it sees. An outsider also sends the victim 12 emails with carefully chosen words, a [published attack](https://files.usenix.org/s3fs-public/cdn/sec16_paper_zhang.pdf). How many of 500 searches does the server work out, on 5,000 real emails?
+
+| | Weak search (one fixed code per word) | Mitra |
+|---|---|---|
+| Emails planted after the search | 100% | **0%** |
+| The same search, made again | 100% | **100%** |
+| Emails planted before the search | 100% | **100%** |
+| Index entries read with no search at all | 74% | **0%** |
+| Server already has a copy of every email (each different search counted once) | 100% | **99.7%** |
+
+So Mitra protects the index and your past searches, and nothing more. It can't hide a search made after emails were planted.
+
+## What the server still learns
+| When | What |
+|---|---|
+| Always | User names, who shares with whom, rounded file sizes, how many index entries there are |
+| You upload, edit or delete | When, which stored pieces belong together, and how many words were added or removed |
+| You search | How many entries match, when each was added, and whether you searched for the same word before |
+| You open a result | Which file you downloaded |
+
+The [full list](docs/LEAKAGE.md) also covers members, revoked members and other users. The [threat model](docs/THREAT_MODEL.md) says what is out of scope.
+
+## Is searching on the server worth it?
+For one person's files, no. Downloading an encrypted index and searching it on your own device is faster and tells the server nothing about your searches.
+
+| | Index on your device | Mitra |
+|---|---|---|
+| Download on a new device, 10,000 emails | 2.0 MiB | 2.0 MiB |
+| Download on a new device, 100,000 emails | 16 MiB | 8 MiB |
+| Typical search, 10,000 emails | under 0.1 ms | 2.7 ms |
+| Server learns from a search | nothing | see above |
+
+Times are from one laptop with no network delay. The [benchmarks](BENCHMARKS.md) have the rest, including storage (small emails take about 7 times their size) and upload speed (97 to 140 MiB/s).
+
+## Good to know
 - Login uses OPAQUE (RFC 9807), so the server never receives your password. A new device needs only the user name and password.
 - **A forgotten password can't be reset**, and the files are then lost.
 - Files live in spaces. Everyone has `main`; create others to share them. Members can read and search a space, and only its owner can change it.
@@ -13,8 +57,6 @@ An end-to-end encrypted drive whose server can search your files without learnin
 - Keys are shared with [age](https://age-encryption.org/) using its post-quantum key type.
 - The app keeps your keys in the system keychain (Windows Credential Manager). The command line keeps them in `drive.key`, protected only by file permissions. Either way, any program you run can read them.
 - The server listens on localhost over plain HTTP. To reach it from elsewhere, put a TLS proxy in front; the client refuses plain `http://` to other computers. This setup has not been tested yet.
-
-This is unaudited student work. Don't trust it with files you can't afford to leak or lose.
 
 ## Try the app
 ```
@@ -43,6 +85,8 @@ cargo run --release -p drive-cli -- revoke trip bob
 ```
 
 ## Where things are
+- `attack-lab/`: the [attacks](attack-lab/README.md) and the demo
+- `video/demo.html`: the page the video is made from
 - `app/src/drive.rs`: what the app can do; `app/src/main.rs`: the commands its page may call; `app/ui`: the page
 - `crates/drive-core/src/crypto.rs`: key derivation, padding, encryption
 - `crates/drive-core/src/mitra.rs`: the searchable index
@@ -56,12 +100,7 @@ cargo run --release -p drive-cli -- revoke trip bob
 - `crates/drive-server/src/spaces.rs`: who may read and write each space
 - `crates/drive-server/tests/end_to_end.rs`: real client against real server
 
-## Docs and checks
-
-- [Threat model](docs/THREAT_MODEL.md)
-- [What leaks](docs/LEAKAGE.md)
-- [Benchmarks](BENCHMARKS.md)
-
+## Checks
 ```
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
