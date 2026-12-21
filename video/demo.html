@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Encrypted Drive: demo</title>
+<style>
+:root { --back:#f4f5f3; --card:#fff; --line:#d9ddd8; --text:#1b211d; --dim:#5b655e; --accent:#1c6b48; --danger:#a4261d; --chosen:#e2ece6; }
+* { box-sizing:border-box; margin:0; }
+html, body { background:#ccc; overflow:hidden; }
+#stage { position:absolute; left:0; top:0; width:1920px; height:1080px; overflow:hidden; background:var(--back); color:var(--text); font:14px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif; transform-origin:0 0; }
+.scene, .cam { position:absolute; left:0; top:0; width:1920px; height:1080px; }
+.cam { transform-origin:0 0; }
+.title { position:absolute; left:960px; top:540px; white-space:nowrap; font:400 40px/1.3 "Segoe UI Variable Display","Segoe UI",sans-serif; letter-spacing:-.02em; }
+.title span { position:relative; display:inline-block; white-space:pre; }
+.title .hl { position:absolute; left:-.12em; right:-.12em; top:.06em; bottom:.02em; border-radius:.16em; background:rgb(28 107 72 / .18); transform-origin:0 50%; }
+canvas { position:absolute; left:0; top:0; }
+.brand { position:absolute; left:0; right:0; top:462px; text-align:center; color:#fff; font:600 104px/1.3 "Segoe UI Variable Display","Segoe UI",sans-serif; letter-spacing:-.03em; }
+.under { position:absolute; left:0; right:0; text-align:center; color:#fff; font-size:34px; }
+.caption { position:absolute; left:0; right:0; text-align:center; font-size:38px; color:var(--text); white-space:nowrap; }
+.btn { display:inline-block; background:var(--card); border:1px solid var(--line); border-radius:6px; padding:7px 12px; white-space:nowrap; }
+.btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+.btn.danger { color:var(--danger); border-color:var(--danger); }
+.btn.small { padding:3px 9px; margin-left:4px; }
+.win { position:absolute; width:1000px; height:560px; background:var(--back); border:1px solid var(--line); border-radius:10px; overflow:hidden; box-shadow:0 12px 40px rgb(20 40 30 / .10); }
+.nav { position:absolute; left:0; top:0; bottom:0; width:210px; border-right:1px solid var(--line); padding:18px 12px; display:grid; gap:10px; align-content:start; }
+.nav b { padding:0 10px; font-size:15px; font-weight:600; }
+.space { padding:7px 12px; border-radius:6px; font-weight:600; background:var(--chosen); }
+.space.off { background:none; font-weight:400; }
+.space small { display:block; font-weight:400; color:var(--dim); }
+.nav .btn { text-align:center; }
+.nav .btn:last-child { position:absolute; left:12px; right:12px; bottom:18px; }
+.main { position:absolute; left:210px; right:0; top:0; bottom:0; padding:18px 20px; }
+.head { display:flex; gap:8px; align-items:center; margin-bottom:12px; }
+.head h1 { font-size:20px; font-weight:600; margin-right:auto; }
+.find { display:flex; gap:8px; margin-bottom:12px; }
+.input { flex:1; background:var(--card); border:1px solid var(--line); border-radius:6px; padding:7px 12px; white-space:pre; }
+.input.focus { outline:2px solid var(--accent); outline-offset:1px; }
+.caret { display:inline-block; width:1.5px; margin-right:-1.5px; height:1.1em; background:var(--text); vertical-align:-.2em; }
+.sum { color:var(--dim); margin-bottom:6px; }
+.row { display:grid; grid-template-columns:1fr 100px 190px; padding:6px 8px; border-bottom:1px solid var(--line); align-items:center; }
+.row > :nth-child(2), .row > :nth-child(3) { text-align:right; }
+.row.top { color:var(--dim); }
+.dialog { position:absolute; left:270px; top:96px; width:460px; padding:22px; border:1px solid var(--line); border-radius:10px; background:var(--back); display:grid; gap:12px; justify-items:start; }
+.dialog h2 { font-size:15px; font-weight:600; }
+.member { display:flex; justify-content:space-between; align-items:center; width:100%; }
+.shade { position:absolute; inset:0; background:rgb(0 0 0 / .45); }
+.error { padding:8px 12px; border:1px solid var(--danger); border-radius:6px; background:var(--card); color:var(--danger); margin-bottom:12px; }
+.db { position:absolute; left:260px; top:170px; width:1400px; height:700px; border:1px solid var(--line); border-radius:14px; background:var(--card); overflow:hidden; font:25px/1 Consolas,monospace; }
+.db .bar { font:600 26px/1 "Segoe UI",sans-serif; padding:24px 32px; border-bottom:1px solid var(--line); background:var(--back); }
+.db .bar small { font-weight:400; color:var(--dim); font-size:24px; margin-left:14px; }
+.db .entry { display:flex; justify-content:space-between; padding:0 32px; height:46px; align-items:center; white-space:nowrap; }
+.scan { position:absolute; left:0; right:0; height:46px; background:rgb(28 107 72 / .14); }
+.col { position:absolute; top:250px; width:700px; height:640px; background:var(--card); border:1px solid var(--line); border-radius:14px; padding:30px 36px; }
+.col h2 { font-size:36px; font-weight:600; }
+.col h2 small { display:block; font-size:25px; font-weight:400; color:var(--dim); }
+.secret { display:flex; justify-content:space-between; align-items:center; height:70px; border-top:1px solid var(--line); font-size:32px; }
+.secret i { font-style:normal; font-size:26px; color:var(--dim); }
+.secret.known b { color:var(--danger); font-weight:600; }
+.secret b { font-weight:400; }
+.tally { position:absolute; left:36px; right:36px; bottom:24px; font-size:32px; font-weight:600; border-top:1px solid var(--line); padding-top:20px; }
+.status { position:absolute; left:0; right:0; top:130px; text-align:center; font-size:44px; letter-spacing:-.01em; white-space:nowrap; }
+.mail { position:absolute; width:84px; height:58px; }
+.big { position:absolute; left:210px; width:1500px; display:grid; grid-template-columns:700px 400px 400px; align-items:center; font-size:38px; border-top:1px solid var(--line); height:190px; }
+.big b { font:600 100px/1 "Segoe UI Variable Display","Segoe UI",sans-serif; letter-spacing:-.03em; text-align:right; }
+#cursor { position:absolute; left:0; top:0; width:38px; height:50px; transform-origin:0 0; }
+#ripple { position:absolute; width:70px; height:70px; border-radius:50%; background:var(--accent); }
+#controls { position:fixed; left:12px; right:12px; bottom:12px; display:flex; gap:10px; }
+#controls input { flex:1; }
+</style>
+<div id="stage"></div>
+<div id="controls"><button id="play">Play</button><input id="time" type="range" min="0" max="89" step="0.01" value="0" aria-label="Time"></div>
+<script>
+/* Screens are redrawn. Every result shown comes from a real run:
+   attack-lab/demo.py (1,000 made-up emails) and attack-lab/results.json (5,000 real ones).
+
+   time   what happens                                             sound
+   0.0    "Introducing", then the name on the green bands          soft chords
+   4.6    Search your files. The server [can't read them].         whoosh
+   9.0    app: type pipeline, click Search, 152 results            keys, click, ticks
+   17.6   This is what [the server] stores.                        whoosh
+   21.4   index entries, then 178 words looked for, 0 found        ticks
+   31.0   Now let's [break it].                                    whoosh
+   34.6   five hidden searches                                     ticks
+   38.4   an outsider sends 8 emails with chosen words             soft whooshes
+   42.6   weak search: 5 of 5 worked out. Mitra: 0 of 5            low ticks
+   49.4   the same searches again: Mitra 5 of 5                    low ticks
+   55.6   the same attack on 5,000 real emails                     ticks
+   64.4   Share a space. [Take it back].                           whoosh
+   68.2   dialogs: Stop sharing, confirm; bob is refused           clicks
+   78.4   For one person's files, [searching on your own device] is better.
+   84.0   name, what this is, how the numbers were made            chime           */
+const DATA = {"all": [["mail/0000.eml", 264], ["mail/0001.eml", 267], ["mail/0002.eml", 259], ["mail/0003.eml", 266], ["mail/0004.eml", 258], ["mail/0005.eml", 264], ["mail/0006.eml", 261], ["mail/0007.eml", 254], ["mail/0008.eml", 258]], "hits": [["mail/0006.eml", 261], ["mail/0015.eml", 260], ["mail/0047.eml", 259], ["mail/0053.eml", 262], ["mail/0055.eml", 271], ["mail/0057.eml", 259], ["mail/0062.eml", 258], ["mail/0069.eml", 261], ["mail/0079.eml", 265]], "count": 152, "entries": [["04d5ee96b1cef67cee9824503bac2a79a38fdfa7508bef5a…", "ac26569ef487d8cc035e125e19efae9492"], ["04d7343c08b8cb7fef884cf567a8f91881534404cc4260c7…", "d4dac078f0073547807ea5d0036a4fe77f"], ["04d7d1520480c5d35c8dd6eadc5a8eed241785ce8d1576f1…", "a56638525595aa448646e9c5de9623d15c"], ["04d8b925e6cf60016d3790a236b56867b7863e5330b051a2…", "b46343dc152331b7e237a2ce9e21326a5f"], ["04db96e8ff6c1abff8788c1ce34f3b3865e1b58f5f7c2caa…", "2eadd13166d878d5a3e05a3ebf0bb524f1"], ["04dc27194c53e6ccca1b6c7e853309e6ecee6990483511e5…", "49398748b7cbcc82e96e2ad2ec95975113"], ["04deaeb0b55d158c33d03d633a2e6ba236a6003ca86a4579…", "92831949c416846deb55d0a2bb7d0af737"], ["04e08a3b2d00849a6eba87cf203a712d260ba75e4bfd56ae…", "06dc6d53c90f033a24a6b13e918dddbd7d"], ["04e225bb2b7f636999e942b0810e09a0cb551de91edda3ee…", "31290385806b0a20c4a6118d471ebf556a"], ["04e600fcfe8cb9fca7888918ce5749c4b43dc1d50497b806…", "4d9ee0e7e46b2f500da8d61385b2ad2341"], ["04e6e9b6ed3a69333e234033051714ac2e8842cfcaf9aed5…", "7ceb9ff8be7f4ec5df792781aba19a6c76"], ["04e97ce5f98c7fc8bd9d73c2d629ea1fa1b2a4a4523163bc…", "ffc4b1ff1e024db18ed26e0b5a9032db08"], ["04ea39e86f3144fadf8560e0a701ba2655eeb5c7aa9dfd92…", "1b6314a16976766306120df06ae173986a"]]};
+const VIDEO = window.VIDEO = { w: 1920, h: 1080, duration: 89 };
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const ease = x => (x = clamp(x), x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
+const lerp = (a, b, k) => a + (b - a) * k;
+const seg = (t, a, b) => clamp((t - a) / (b - a));
+const kf = keys => t => { if (t <= keys[0][0]) return keys[0][1]; for (let i = 1; i < keys.length; i++) { const [a, va] = keys[i - 1], [b, vb] = keys[i]; if (t <= b) return lerp(va, vb, ease((t - a) / (b - a))); } return keys.at(-1)[1]; };
+const rng = s => () => (s = (s + 0x6D2B79F5) | 0, s = Math.imul(s ^ (s >>> 15), 1 | s), s ^= s + Math.imul(s ^ (s >>> 7), 61 | s), ((s ^ (s >>> 14)) >>> 0) / 4294967296);
+const stage = document.getElementById("stage");
+const show = (el, on) => { el.style.opacity = on; el.style.visibility = on > 0 ? "visible" : "hidden"; };
+
+const scenes = [];
+/** A scene is visible from a to b and fades at both ends. `html` goes inside its camera. */
+function scene(a, b, html, draw = () => {}) {
+  const el = document.createElement("div");
+  el.className = "scene"; el.innerHTML = `<div class="cam">${html}</div>`; stage.append(el);
+  const s = { a, b, el, cam: el.firstChild, $: q => el.querySelector(q), $$: q => [...el.querySelectorAll(q)], draw };
+  scenes.push(s); return s;
+}
+/** Put the point (x, y) of the scene in the middle of the frame, enlarged by k. */
+const look = (s, x, y, k) => { s.cam.style.transform = `translate(${960 - x * k}px,${540 - y * k}px) scale(${k})`; };
+
+function title(a, b, before, key, after = "") {
+  const words = text => text.split(/(?<= )/).filter(Boolean).map(w => `<span class="w">${w}</span>`).join("");
+  const s = scene(a, b, `<div class="title">${words(before)}<span><span class="hl"></span>${words(key)}</span>${words(after)}</div>`, t => {
+    const el = s.$(".title"), w = el.offsetWidth, all = s.$$(".w");
+    el.style.marginLeft = -w / 2 + "px"; el.style.marginTop = -el.offsetHeight / 2 + "px";
+    all.forEach((x, i) => { x.style.opacity = ease(seg(t, .15 + i * .1, .55 + i * .1)); });
+    s.$(".hl").style.transform = `scaleX(${ease(seg(t, 1.5, 2.1))})`;
+    look(s, 960, 540, lerp(1.15, 1440 / w, ease(seg(t, .5, 1.9))) + t * .006);
+  });
+}
+
+// The name on slow green bands, drawn once.
+const bands = document.createElement("canvas"); bands.width = 2600; bands.height = 1080;
+{ const g = bands.getContext("2d"), wave = g.createLinearGradient(0, 0, 2600, 900);
+  ["#0f3d29", "#1c6b48", "#134a32", "#2b8259", "#17583b", "#23734f", "#0f3d29"].forEach((c, i, all) => wave.addColorStop(i / (all.length - 1), c));
+  g.fillStyle = wave; g.fillRect(0, 0, 2600, 1080); }
+function brand(a, b, extra, draw) {
+  const s = scene(a, b, `<canvas width="1920" height="1080"></canvas><div class="brand">Encrypted Drive</div>${extra}`, t => {
+    s.$("canvas").getContext("2d").drawImage(bands, -340 + t * 26, 0);
+    look(s, 960, 540, 1); draw?.(s, t);
+  });
+}
+
+const nav = (spaces, user) => `<div class="nav"><b>Spaces</b>${spaces}<div class="btn">New space</div><div class="btn">${user}</div></div>`;
+const fileRow = ([name, size], mine = true) => `<div class="row"><span>${name}</span><span>${size} B</span><span><span class="btn small">Download</span>${mine ? '<span class="btn small danger">Delete</span>' : ""}</span></div>`;
+const app = (id, x, y, main, rest = "") => `<div class="win" id="${id}" style="left:${x}px;top:${y}px">${main}${rest}</div>`;
+const table = rows => `<div class="row top"><span>Name</span><span>Size</span><span></span></div>${rows}`;
+
+// ---- open
+{ const s = scene(0, 1.9, `<div class="title" style="left:0;width:1920px;text-align:center;top:505px;font-size:52px">Introducing</div>`, t => { look(s, 960, 540, 1 + t * .02); s.$(".title").style.opacity = ease(seg(t, .3, .9)); }); }
+brand(1.7, 4.8, "");
+title(4.6, 9.2, "Search your files. The server ", "can't read them.");
+
+// ---- search in the app
+{ const word = "pipeline", s = scene(9, 17.8, app("a", 460, 260,
+    nav('<div class="space">main<small>only you</small></div>', "alice") +
+    `<div class="main"><div class="head"><h1>main</h1><span class="btn">Share</span><span class="btn">Add folder</span><span class="btn primary">Add files</span></div>
+     <div class="find"><div class="input focus"><span class="typed"></span><span class="caret"></span><span class="hint" style="color:var(--dim)">Search inside your text files and emails</span></div><span class="btn go">Search</span></div>
+     <div class="sum"></div><div class="before">${table(DATA.all.map(f => fileRow(f)).join(""))}</div><div class="after" style="position:absolute;left:20px;right:20px;top:153px">${table(DATA.hits.map(f => fileRow(f)).join(""))}</div></div>`) +
+    `<div class="caption" style="top:850px;font-size:25px">1,000 made-up emails, searched in about 40 ms on one laptop</div>`, t => {
+    const n = Math.floor(clamp((t - 1.3) / .11, 0, word.length)), found = t >= 3.65;
+    s.$(".typed").textContent = word.slice(0, n); s.$(".hint").style.display = n ? "none" : "";
+    s.$(".caret").style.opacity = t > 3.3 ? 0 : (n && n < word.length) || t % 1 < .5 ? 1 : 0;
+    s.$(".sum").textContent = found ? `${DATA.count} files contain pipeline` : "1000 files";
+    show(s.$(".before"), found ? 0 : 1); show(s.$(".after"), found ? 1 : 0);
+    s.$$(".after .row").forEach((r, i) => { r.style.opacity = ease(seg(t, 3.65 + i * .06, 3.95 + i * .06)); });
+    s.$(".caption").style.opacity = ease(seg(t, 5.8, 6.3));
+    const k = kf([[0, 2.5], [2.6, 2.7], [3.5, 2.3], [5.6, 1.5]])(t);
+    look(s, kf([[0, 900], [2.2, 960], [3.5, 1130], [5.6, 960]])(t), kf([[0, 350], [3.5, 390], [5.6, 570]])(t), k);
+  });
+  s.pointer = { at: () => s.$(".go"), path: [[2.0, 300, 330], [3.1, 0, 0]], click: 3.4, end: 4.6 }; }
+
+title(17.6, 21.6, "This is what ", "the server", " stores.");
+
+// ---- the server's database
+{ const s = scene(21.4, 31.2, `<div class="db"><div class="bar">Search index on the server<small>address, value</small></div><div style="position:relative">
+      ${DATA.entries.map(([a, v]) => `<div class="entry"><span>${a}</span><span style="color:var(--dim)">${v}</span></div>`).join("")}<div class="scan"></div></div></div>
+    <div class="caption" style="top:930px"></div>`, t => {
+    s.$$(".entry").forEach((r, i) => { r.style.opacity = ease(seg(t, .2 + i * .09, .6 + i * .09)); });
+    const p = seg(t, 4, 7);
+    s.$(".scan").style.top = lerp(0, 46 * 12.4, ease(p)) + "px"; s.$(".scan").style.opacity = seg(t, 3.7, 4) * (1 - seg(t, 7, 7.3));
+    s.$(".caption").innerHTML = t < 7 ? `Looking for every word in the emails: ${Math.round(178 * ease(p))}` : "<b>178 words looked for in all its files, 0 found</b>";
+    s.$(".caption").style.opacity = ease(seg(t, 3.6, 4));
+    look(s, kf([[0, 800], [3.4, 960]])(t), kf([[0, 420], [3.4, 560]])(t), kf([[0, 1.55], [3.4, 1.05]])(t));
+  }); }
+
+title(31, 34.8, "Now let's ", "break it.");
+
+// ---- the attack, as attack-lab/demo.py runs it
+{ const words = ["pipeline", "merger", "lawsuit", "salary", "resign"];
+  const col = (id, x, name, note) => `<div class="col ${id}" style="left:${x}px"><h2>${name}<small>${note}</small></h2><div style="height:18px"></div>${words.map((_, i) => `<div class="secret"><i>Search ${i + 1}</i><b></b></div>`).join("")}<div class="tally"></div></div>`;
+  const mail = '<svg class="mail" viewBox="0 0 84 58"><rect x="1.5" y="1.5" width="81" height="55" rx="6" fill="#fff" stroke="#a4261d" stroke-width="3"/><path d="M4 6 42 34 80 6" fill="none" stroke="#a4261d" stroke-width="3"/></svg>';
+  const s = scene(34.6, 55.8, `<div class="status"></div>${col("weak", 230, "Weak search", "One fixed code per word")}${col("mitra", 990, "Mitra", "What this drive uses")}${mail.repeat(8)}`, t => {
+    const steps = [[0, "Five secret searches"], [3.8, "Then an outsider sends 8 emails with chosen words"], [8, "Can the server now work out those searches?"], [14.8, "The same searches, made again"]];
+    const i = steps.findLastIndex(x => t >= x[0]), st = s.$(".status");
+    st.textContent = steps[i][1]; st.style.opacity = ease(seg(t, steps[i][0], steps[i][0] + .4));
+    const reveal = (name, from) => {
+      const rows = s.$$(`.${name} .secret`); let known = 0;
+      rows.forEach((r, j) => { const on = t >= from + j * .42; known += on; r.className = "secret" + (on ? " known" : ""); r.lastChild.textContent = on ? words[j] : "••••••••"; r.style.opacity = ease(seg(t, .3 + j * .22, .7 + j * .22)); });
+      const tally = s.$(`.${name} .tally`); tally.textContent = `${known} of 5 worked out`; tally.style.color = known ? "var(--danger)" : "var(--accent)"; tally.style.opacity = ease(seg(t, 8.2, 8.7));
+    };
+    reveal("weak", 9); reveal("mitra", 15.8);
+    s.$$(".mail").forEach((m, j) => { const p = ease(seg(t, 4.3 + j * .16, 6 + j * .16)), side = j % 2;
+      m.style.left = lerp(918, side ? 1300 : 540, p) + (j - 3.5) * 12 + "px"; m.style.top = lerp(-90, 500 + (j >> 1) * 40, p) + "px"; m.style.opacity = p * (1 - seg(t, 6.4 + j * .08, 7 + j * .08)); });
+    look(s, 960, 540, kf([[0, 1.04], [3, 1]])(t));
+  }); }
+
+// ---- the attack lab's numbers
+{ const s = scene(55.6, 64.6, `<div class="status" style="top:150px">The same attack on 5,000 real emails</div>
+    <div class="big" style="top:270px;height:90px;border:0;color:var(--dim)"><span>Share of 500 searches worked out</span><span style="text-align:right">Weak search</span><span style="text-align:right">Mitra</span></div>
+    <div class="big r" style="top:360px"><span>Searches made before the planted emails</span><b class="n" style="color:var(--danger)"></b><b class="z" style="color:var(--accent)">0%</b></div>
+    <div class="big r" style="top:550px"><span>The same searches, made again</span><b class="n" style="color:var(--danger)"></b><b class="n" style="color:var(--danger)"></b></div>
+    <div class="caption" style="top:810px;font-size:36px">Mitra protects your past searches. It can't protect the next ones.</div>`, t => {
+    s.$$(".r").forEach((r, i) => { r.style.opacity = ease(seg(t, .6 + i * 1.5, 1.1 + i * 1.5)); r.querySelectorAll(".n").forEach(n => { n.textContent = Math.round(100 * ease(seg(t, .8 + i * 1.5, 1.9 + i * 1.5))) + "%"; }); });
+    s.$(".caption").style.opacity = ease(seg(t, 4.2, 4.7));
+    look(s, 960, 540, 1 + t * .004);
+  }); }
+
+title(64.4, 68.4, "Share a space. ", "Take it back.");
+
+// ---- revoke, then what bob sees
+{ const alice = scene(68.2, 74.6, app("b", 460, 260,
+    nav('<div class="space">main<small class="who">shared with bob</small></div>', "alice") +
+    `<div class="main"><div class="head"><h1>main</h1><span class="btn">Share</span><span class="btn">Add folder</span><span class="btn primary">Add files</span></div><div class="find"><div class="input" style="color:var(--dim)">Search inside your text files and emails</div><span class="btn">Search</span></div><div class="sum">1000 files</div>${table(DATA.all.map(f => fileRow(f)).join(""))}</div>`,
+    `<div class="shade"></div><div class="dialog people"><h2>Who can read this space</h2><div class="member"><span class="name">bob</span><span class="btn danger stop">Stop sharing</span></div><span style="color:var(--dim)">Share with</span><div class="input" style="width:100%;color:var(--dim)">User name</div><span class="btn">Find</span><span class="btn">Close</span></div>
+     <div class="shade two"></div><div class="dialog ask" style="top:130px"><p>Stop sharing main with bob? They can't read anything you add from now on, but may have kept copies of what is there.</p><div><span class="btn">Cancel</span> <span class="btn danger yes" style="margin-left:4px">Stop sharing</span></div></div>`), t => {
+    const asked = t >= 2.3 && t < 4.5, done = t >= 4.5;
+    show(alice.$(".ask"), asked ? 1 : 0); show(alice.$(".two"), asked ? 1 : 0);
+    alice.$(".name").textContent = done ? "Only you" : "bob"; show(alice.$(".stop"), done ? 0 : 1); alice.$(".who").textContent = done ? "only you" : "shared with bob";
+    look(alice, 960, kf([[0, 500], [1.5, 480]])(t), kf([[0, 1.75], [1.5, 2.1]])(t));
+  });
+  alice.pointer = { at: t => alice.$(t < 2.7 ? ".stop" : ".yes"), path: [[.5, 260, 200], [1.8, 0, 0], [2.7, 0, 0]], from: [2.7, 3.8], click: 2.2, click2: 4.3, end: 5.6 };
+  const bob = scene(74.4, 78.6, app("c", 460, 260,
+    nav('<div class="space">alice/main<small>read-only</small></div><div class="space off">main<small>only you</small></div>', "bob") +
+    `<div class="main"><div class="head"><h1>alice/main</h1></div><div class="find"><div class="input">pipeline</div><span class="btn">Search</span></div><div class="error">the server has nothing by that name</div></div>`), t => {
+    bob.$(".error").style.opacity = ease(seg(t, .9, 1.2));
+    look(bob, kf([[0, 960], [2, 1000]])(t), kf([[0, 480], [2, 440]])(t), kf([[0, 1.6], [2, 1.9]])(t));
+  }); }
+
+title(78.4, 84.2, "For one person's files, ", "searching on your own device", " is still better.");
+brand(84, 89.4, `<div class="under a" style="top:620px">An unaudited student project</div><div class="under b" style="top:960px;font-size:28px">Screens redrawn. Results are from real runs.</div>`,
+  (s, t) => { s.$(".a").style.opacity = ease(seg(t, .6, 1.1)); s.$(".b").style.opacity = ease(seg(t, 1.1, 1.6)); });
+
+// ---- cursor, drawn over everything at frame size
+stage.insertAdjacentHTML("beforeend", `<div id="ripple"></div><svg id="cursor" viewBox="0 0 19 25"><path d="M1 1v19l5-4.6 3.2 7.6 3.3-1.4-3.2-7.4H16z" fill="#111" stroke="#fff" stroke-width="1.4"/></svg>`);
+const cursor = document.getElementById("cursor"), ripple = document.getElementById("ripple");
+function centre(el) { const r = el.getBoundingClientRect(), o = stage.getBoundingClientRect(), k = o.width / 1920; return [(r.left + r.width * .5 - o.left) / k, (r.top + r.height * .55 - o.top) / k]; }
+
+window.seek = time => {
+  let pointed = false;
+  scenes.forEach((s, i) => {
+    const on = (i ? ease(seg(time, s.a, s.a + .35)) : 1) * (i === scenes.length - 1 ? 1 : 1 - ease(seg(time, s.b - .35, s.b)));
+    show(s.el, on); if (!on) return;
+    const t = time - s.a; s.draw(t);
+    const p = s.pointer; if (!p || t < p.path[0][0] || t > p.end) return;
+    pointed = true;
+    const dx = kf(p.path.map(k => [k[0], k[1]]))(t), dy = kf(p.path.map(k => [k[0], k[2]]))(t);
+    let [x, y] = centre(p.at(t));
+    if (p.from && t >= p.from[0]) { const [a, b] = centre(s.$(".stop")), k = ease(seg(t, ...p.from)); x = lerp(a, x, k); y = lerp(b, y, k); }
+    const click = p.click2 && t > p.click2 - .3 ? p.click2 : p.click;
+    const press = seg(t, click - .1, click) * (1 - seg(t, click, click + .15));
+    cursor.style.transform = `translate(${x + dx}px,${y + dy}px) scale(${1.25 - press * .15})`;
+    cursor.style.opacity = seg(t, p.path[0][0], p.path[0][0] + .25) * (1 - seg(t, p.end - .3, p.end));
+    const r = seg(t, click, click + .45); ripple.style.opacity = r > 0 && r < 1 ? .3 * (1 - r) : 0;
+    ripple.style.transform = `translate(${x - 35}px,${y - 35}px) scale(${lerp(.3, 1.5, r)})`;
+  });
+  if (!pointed) cursor.style.opacity = ripple.style.opacity = 0;
+};
+
+// ---- sound: piano-like chords at 104 BPM, light percussion, small effects
+window.buildAudio = async ctx => {
+  const out = ctx.createGain(); out.gain.value = .5; out.connect(ctx.destination);
+  const rand = rng(7), noise = ctx.createBuffer(1, 48000, 48000), d = noise.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = rand() * 2 - 1;
+  const note = (t, f, len, vol, type = "sine") => { const o = ctx.createOscillator(), g = ctx.createGain(); o.type = type; o.frequency.value = f;
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + .012); g.gain.exponentialRampToValueAtTime(.0001, t + len); o.connect(g).connect(out); o.start(t); o.stop(t + len); };
+  const hiss = (t, len, vol, f0, f1 = f0, q = 1) => { const n = ctx.createBufferSource(), b = ctx.createBiquadFilter(), g = ctx.createGain(); n.buffer = noise; n.loop = true; b.type = "bandpass"; b.Q.value = q;
+    b.frequency.setValueAtTime(f0, t); b.frequency.exponentialRampToValueAtTime(f1, t + len); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + len * .35); g.gain.exponentialRampToValueAtTime(.0001, t + len); n.connect(b).connect(g).connect(out); n.start(t); n.stop(t + len); };
+  const hz = m => 440 * 2 ** ((m - 69) / 12), beat = 60 / 104;
+  const chords = [[50, 62, 66, 69], [47, 62, 66, 71], [43, 59, 62, 67], [45, 61, 64, 69]], dark = [[47, 59, 62, 66], [43, 59, 62, 67], [40, 59, 64, 67], [42, 58, 61, 66]];
+  for (let bar = 0; bar * beat * 4 < 86; bar++) {
+    const t = bar * beat * 4, attack = t > 31 && t < 55, c = (attack ? dark : chords)[bar % 4], late = 1 - seg(t, 82, 88) * .6;
+    note(t, hz(c[0] - 12), beat * 4, .16 * late); note(t, hz(c[0]), beat * 3.6, .08 * late, "triangle");
+    for (let i = 0; i < 8; i++) { const m = c[1 + [0, 1, 2, 1, 0, 2, 1, 2][i]]; note(t + i * beat / 2, hz(m), 1.1, (i % 2 ? .05 : .075) * late, "triangle"); note(t + i * beat / 2, hz(m + 12), .5, .018 * late); }
+    if (t > 8.5 && t < 83) for (let i = 0; i < 4; i++) { hiss(t + (i + .5) * beat, .06, .03, 7000); if (i % 2 === 0) { const o = ctx.createOscillator(), g = ctx.createGain(), k = t + i * beat; o.frequency.setValueAtTime(110, k); o.frequency.exponentialRampToValueAtTime(45, k + .12); g.gain.setValueAtTime(.16, k); g.gain.exponentialRampToValueAtTime(.0001, k + .2); o.connect(g).connect(out); o.start(k); o.stop(k + .2); } }
+  }
+  const key = t => hiss(t, .03, .09, 2600 + rand() * 900, 2000, 2), click = t => { hiss(t, .025, .22, 3200, 1800, 2); note(t, 240, .05, .08); };
+  const tick = (t, f = 1250) => note(t, f, .12, .05), swoosh = t => hiss(t, .8, .07, 300, 1500, .8);
+  for (const s of [4.6, 17.6, 31, 64.4, 78.4]) swoosh(s + .4);
+  for (let i = 0; i < 8; i++) key(9 + 1.3 + (i + 1) * .11);
+  click(9 + 3.4); for (let i = 0; i < 6; i++) tick(9 + 3.7 + i * .06, 900 + i * 60);
+  for (let i = 0; i < 12; i++) tick(21.6 + i * .09, 700 + (i % 3) * 80); tick(28.4, 1560);
+  for (let i = 0; i < 5; i++) { tick(34.9 + i * .22); note(34.6 + 9 + i * .42, 196, .3, .12, "triangle"); note(34.6 + 15.8 + i * .42, 175, .3, .12, "triangle"); }
+  for (let i = 0; i < 8; i++) hiss(38.9 + i * .16, .35, .04, 600, 1800);
+  tick(56.4, 1100); tick(57.9, 1100); click(68.2 + 2.2); click(68.2 + 4.3); note(75.4, 220, .3, .1, "triangle");
+  [74, 78, 81, 86].forEach((m, i) => note(84.3 + i * .09, hz(m), 3, .06));
+};
+
+if (location.search.includes("render")) { document.getElementById("controls").remove(); }
+else {
+  const fit = () => { stage.style.transform = `scale(${Math.min(innerWidth / 1920, innerHeight / 1080)})`; }; onresize = fit; fit();
+  let ac, buf, src, begun = 0, offset = 0, playing = false; const bar = document.getElementById("time"), button = document.getElementById("play");
+  const now = () => playing ? (offset + ac.currentTime - begun) % VIDEO.duration : offset;
+  const pause = () => { if (!playing) return; offset = now(); src.stop(); playing = false; button.textContent = "Play"; };
+  const play = async () => { ac ??= new AudioContext(); if (!buf) { const off = new OfflineAudioContext(2, 48000 * VIDEO.duration, 48000); await buildAudio(off); buf = await off.startRendering(); }
+    src = ac.createBufferSource(); src.buffer = buf; src.connect(ac.destination); src.start(0, offset); begun = ac.currentTime; playing = true; button.textContent = "Pause"; };
+  button.onclick = () => playing ? pause() : play(); bar.oninput = () => { pause(); offset = +bar.value; };
+  (function loop() { const t = now(); seek(t); if (playing) bar.value = t; requestAnimationFrame(loop); })();
+}
+</script>
+</html>

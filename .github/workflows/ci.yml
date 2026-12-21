@@ -14,6 +14,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --exclude drive-app --all-targets --locked -- -D warnings
       - run: cargo test --workspace --exclude drive-app --locked
+      - run: make demo
   # Apart from the rest, because it needs the window system's libraries.
   app:
     runs-on: ubuntu-latest
