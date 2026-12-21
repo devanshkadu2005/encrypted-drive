@@ -14,13 +14,14 @@
       <h1>Encrypted Drive</h1>
       <p>Your files and their words are encrypted on this computer. The server can search them but not read them.</p>
       <label>User name <input id="user" required autocomplete="off" autocapitalize="none" spellcheck="false"></label>
-      <label>Password <input id="password" type="password" required minlength="12"></label>
+      <label id="recovery-row" hidden>Recovery code <input id="recovery" autocomplete="off" spellcheck="false"></label>
+      <label><span id="password-label">Password</span> <input id="password" type="password" required minlength="12"></label>
       <label id="again-row" hidden>Password again <input id="again" type="password"></label>
-      <p id="no-reset" class="warning" hidden>A forgotten password can't be reset. Without it, your files are lost.</p>
       <label>Server <input id="server" required value="http://127.0.0.1:8080" spellcheck="false"></label>
       <p class="error" role="alert"></p>
       <button class="primary" id="login-button">Log in</button>
       <button type="button" class="link" id="switch">Create an account</button>
+      <button type="button" class="link" id="forgot">Forgot your password?</button>
     </form>
   </main>
 
@@ -63,7 +64,7 @@
       <button>Find</button>
     </form>
     <section id="compare" hidden>
-      <p>The server says this is their code:</p>
+      <p>The server says this is their sharing code:</p>
       <p id="code" class="code"></p>
       <p>Ask them, in person or on a call, to open their account in this app and read theirs out. <strong>If the codes differ, the server is cheating. Don't share.</strong></p>
       <p>They will be able to read every file in this space, and to find out which words files you deleted from it contained.</p>
@@ -76,17 +77,36 @@
   <dialog id="account-dialog" aria-labelledby="account-title">
     <h2 id="account-title">Your account</h2>
     <p><span id="account-user"></span> on <span id="account-server"></span></p>
-    <p>Your code. Read it out to anyone who wants to share with you:</p>
+    <p>Your sharing code. Read it out to anyone who wants to share with you:</p>
     <p id="my-code" class="code"></p>
+    <details>
+    <summary>Change password</summary>
     <form id="password-form">
       <label>Current password <input id="old" type="password" required></label>
       <label>New password (at least 12 characters) <input id="new" type="password" required minlength="12"></label>
       <label>New password again <input id="new-again" type="password" required></label>
       <button>Change password</button>
     </form>
+    </details>
+    <details>
+    <summary>Recovery code</summary>
+    <form id="recovery-form">
+      <p>It lets you set a new password if you forget yours. A new code cancels the old one. Changing your password doesn't, so make a new code if someone else may have seen yours.</p>
+      <label>Current password <input id="recovery-password" type="password" required></label>
+      <button>Make a new code</button>
+    </form>
+    </details>
     <p class="error" role="alert"></p>
     <button id="logout">Log out</button>
     <button class="close">Close</button>
+  </dialog>
+
+  <dialog id="recovery-dialog" aria-labelledby="recovery-title">
+    <h2 id="recovery-title">Write down your recovery code</h2>
+    <p id="recovery-code" class="code"></p>
+    <p>It is shown only once. Keep it somewhere safe, away from this computer. Never read it out to anyone: whoever has it can open your files.</p>
+    <p class="warning">If you lose both your password and this code, your files are lost.</p>
+    <button class="close primary">I've written it down</button>
   </dialog>
 
   <dialog id="space-dialog" aria-labelledby="space-title">

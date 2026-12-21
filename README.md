@@ -51,7 +51,8 @@ Times are from one laptop with no network delay. The [benchmarks](BENCHMARKS.md)
 
 ## Good to know
 - Login uses OPAQUE (RFC 9807), so the server never receives your password. A new device needs only the user name and password.
-- **A forgotten password can't be reset**, and the files are then lost.
+- Signing up shows a **recovery code**, which can set a new password if you forget yours. Write it down: it is shown once, and anyone who has it can open your files. **If you lose both the password and the code, your files are lost.**
+- Changing your password doesn't cancel the recovery code. If someone may have seen the code or known your old password, make a new one, which does.
 - Files live in spaces. Everyone has `main`; create others to share them. Members can read and search a space, and only its owner can change it.
 - Revoking someone gives the space a new key, so they can't read anything added later. They may have kept what they could already read.
 - Keys are shared with [age](https://age-encryption.org/) using its post-quantum key type.
@@ -74,6 +75,7 @@ cargo run --release -p drive-cli -- search pipeline
 cargo run --release -p drive-cli -- ls
 cargo run --release -p drive-cli -- get notes.txt copy.txt
 ```
+Forgot the password? Run `logout` if you are still logged in, then `recover alice` with your recovery code. `recovery-code` makes a new code.
 
 Sharing, with a second account `bob` (use `--key bob.key` to be Bob on the same computer):
 ```

@@ -15,7 +15,7 @@ use axum::{extract::Request, http::StatusCode, middleware, response::IntoRespons
 use drive_core::{
     account::{self, Account, Hello},
     client::{Change, Client, Files, Summary},
-    crypto::{CHUNK, MAX_SEALED_CHUNK, SpaceKey, random},
+    crypto::{CHUNK, MAX_SEALED_CHUNK, SpaceKey, derive, random},
     keywords,
     manifest::{Commit, StoredCounters},
     space::{MAIN, Space},
@@ -739,6 +739,85 @@ fn changing_the_password_keeps_the_files_and_ends_other_logins() {
 }
 
 #[test]
+fn a_forgotten_password_can_be_replaced_with_the_recovery_code() {
+    let mut s = Setup::new();
+    let url = s.account.server.clone();
+    s.put_indexed("a", b"hello", "gas");
+    let bob = s.user("bob");
+    s.share("bob");
+    let new = "a completely new one";
+    let refused = |user: &str, code: &str| {
+        let error = account::recover(&url, user, code, new).err().unwrap();
+        assert_eq!(error.to_string(), "wrong user name or recovery code");
+    };
+
+    refused("owner", &"0".repeat(32)); // there is no code yet
+    assert!(s.account.new_recovery_code("not the password").is_err());
+    let first = s.account.new_recovery_code(PASSWORD).unwrap();
+    let code = s.account.new_recovery_code(PASSWORD).unwrap();
+    let bobs = bob.new_recovery_code(PASSWORD).unwrap();
+    refused("owner", &first);
+    refused("owner", &bobs);
+    refused("bob", &code);
+    refused("nobody", &code);
+    assert!(account::recover(&url, "owner", &code, "short").is_err());
+    assert!(s.client().list().is_ok(), "nothing has changed so far");
+
+    // Whoever forgot the password has tried a few first. That must not block the way back.
+    let guess = || account::login(&url, "owner", "wrong horse battery").err();
+    while !guess().unwrap().to_string().contains("too many") {}
+    let identity = s.account.me().unwrap().code();
+    let recovered = account::recover(&url, "owner", &code, new).unwrap();
+    assert!(s.account.spaces().is_err(), "old logins have ended");
+    assert!(account::login(&url, "owner", PASSWORD).is_err());
+    s.account = recovered;
+    assert_eq!(s.account.me().unwrap().code(), identity);
+    assert_eq!(s.search("gas"), ["a"]);
+    assert_eq!(s.get("a").unwrap(), b"hello");
+    let shared = open(&bob, "owner/main");
+    assert_eq!(search(&shared, "gas"), ["a"], "sharing is not affected");
+
+    // The code outlives password changes, until there is a new one.
+    s.account.change_password(new, PASSWORD).unwrap();
+    s.account = account::recover(&url, "owner", &code, new).unwrap();
+    s.account.new_recovery_code(new).unwrap();
+    refused("owner", &code);
+}
+
+#[test]
+fn a_cut_off_recovery_can_be_repeated() {
+    let s = Setup::new();
+    s.put_indexed("a", b"hello", "gas");
+    let code = s.account.new_recovery_code(PASSWORD).unwrap();
+    for answer_lost in [false, true] {
+        s.crash.answer_lost.store(answer_lost, SeqCst);
+        let mut cut_off = 0;
+        loop {
+            let password = format!("new password {answer_lost} {cut_off}");
+            s.crash.after_requests.store(cut_off, SeqCst);
+            let result = account::recover(&s.account.server, "owner", &code, &password);
+            s.crash.after_requests.store(-1, SeqCst);
+            if result.is_ok() {
+                break;
+            }
+            cut_off += 1;
+            let again = account::recover(&s.account.server, "owner", &code, PASSWORD).unwrap();
+            assert_eq!(search(&open(&again, MAIN), "gas"), ["a"]);
+        }
+        assert!(cut_off >= 5, "only {cut_off} requests were cut off");
+    }
+}
+
+#[test]
+fn accounts_from_before_recovery_codes_can_get_one() {
+    let s = Setup::new();
+    s.db().execute("DROP TABLE recovery", []).unwrap();
+    let s = s.restart();
+    let code = s.account.new_recovery_code(PASSWORD).unwrap();
+    account::recover(&s.account.server, "owner", &code, "a completely new one").unwrap();
+}
+
+#[test]
 fn old_sessions_expire_and_cannot_change_the_password() {
     let s = Setup::new();
     let age = |seconds: i64| {
@@ -746,7 +825,7 @@ fn old_sessions_expire_and_cannot_change_the_password() {
         s.db().execute(sql, [seconds]).unwrap();
     };
     let token = Some(s.account.token);
-    for path in ["/password/start", "/password/finish"] {
+    for path in ["/password/start", "/password/finish", "/recovery/new"] {
         age(0);
         assert_eq!(s.status("POST", path, token, b"junk"), 400);
         age(10 * 60);
@@ -807,6 +886,7 @@ fn every_data_route_needs_a_login() {
         ("GET", format!("{root}/naive/{id}{id}")),
         ("POST", "/password/start".into()),
         ("POST", "/password/finish".into()),
+        ("POST", "/recovery/new".into()),
         ("POST", "/logout".into()),
     ] {
         for token in [None, Some([7; 32])] {
@@ -927,6 +1007,12 @@ fn the_server_never_stores_the_password_or_a_usable_key() {
     s.share("bob");
     s.revoke("bob");
     let keys = s.space().keys;
+    let code = s.account.new_recovery_code(PASSWORD).unwrap();
+    let code = hex::decode(code.replace('-', "")).unwrap();
+    let proof = derive(&code, b"encrypted-drive/v1/recovery-proof");
+    let recovery = derive(&code, b"encrypted-drive/v1/recovery-key");
+    // The server has a hash of the proof, so these really are the values in use.
+    assert!(dump(&s).contains(blake3::hash(&proof).as_bytes().as_slice()));
     // The keystore holds the private key as text, then 32 secret bytes.
     let keystore = postcard::to_stdvec(&s.account.keystore).unwrap();
     let (private, secret) = keystore.split_at(keystore.len() - 32);
@@ -937,6 +1023,9 @@ fn the_server_never_stores_the_password_or_a_usable_key() {
         &s.account.token,
         &private[2..],
         secret,
+        &code,
+        &proof,
+        &recovery,
     ];
     for path in files_in(&s.path("server")).iter().filter(|p| p.is_file()) {
         let data = fs::read(path).unwrap();

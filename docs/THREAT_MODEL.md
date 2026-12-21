@@ -10,6 +10,7 @@ File contents, file names, keywords and search queries. The server must never se
 
 ## Trusted
 - The owner's device and any device they log in on, including the login file kept there.
+- Wherever the owner keeps the recovery code. It opens everything, like the password.
 - Current members, with the space's whole index history, including the keywords of deleted files (see LEAKAGE.md).
 
 ## Out of scope for v1
@@ -26,6 +27,7 @@ File contents, file names, keywords and search queries. The server must never se
 | A new file can't be linked to past searches (forward privacy) | Mitra | M3 |
 | Deleted entries aren't revealed by later searches beyond Type-II leakage | Mitra | M3 |
 | The server never sees the password | OPAQUE with Argon2 | M4 |
+| The server never sees the recovery code, or anything that opens the keys | 128 random bits; HKDF gives the server a proof and keeps the key on the device | after M7 |
 | A revoked member can't read new data, even with a full server dump | New space key per epoch; the server refuses uploads under an old one | M5 |
 | The server can't swap in a key of its own when a space is shared | Both people compare a short code; the owner keeps the key from then on | M5 |
 
