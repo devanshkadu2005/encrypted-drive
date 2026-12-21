@@ -17,7 +17,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    crypto::{Key, SpaceKey, open, pad, seal},
+    crypto::{Key, MIN_PADDED, SpaceKey, open, pad, seal},
     manifest::Id,
 };
 
@@ -98,7 +98,7 @@ impl Keys {
 
     pub fn seal_counters(&self, counters: &Counters, version: u64) -> Result<Vec<u8>> {
         let mut plain = postcard::to_stdvec(&counters.0)?;
-        pad(&mut plain); // otherwise the length reveals how many new words each upload had
+        pad(&mut plain, MIN_PADDED); // otherwise the length reveals how many new words each upload had
         Ok(seal(&self.meta, &counters_aad(version), &plain))
     }
 
@@ -113,7 +113,7 @@ fn counters_aad(version: u64) -> Vec<u8> {
 }
 
 /// How many updates each word has had, counting claimed ones that never arrived.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Counters(HashMap<[u8; 16], u32>);
 
 impl Counters {

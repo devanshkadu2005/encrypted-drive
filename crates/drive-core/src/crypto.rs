@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 pub const CHUNK: usize = 1024 * 1024;
-const MIN_PADDED: usize = 4096;
+/// Smallest padded size of file contents, word lists and counter tables.
+pub const MIN_PADDED: usize = 4096;
 const NONCE: usize = 24;
 const TAG: usize = 16;
 /// Size of the largest encrypted chunk: nonce, padded plaintext, tag.
@@ -79,9 +80,9 @@ pub fn naive_token(key: &Key, word: &str) -> [u8; 32] {
     *blake3::keyed_hash(key, word.as_bytes()).as_bytes()
 }
 
-/// Zero-pad to the next power of two (at least 4 KiB) so only a rounded size leaks.
-pub fn pad(data: &mut Vec<u8>) {
-    data.resize(data.len().max(MIN_PADDED).next_power_of_two(), 0);
+/// Zero-pad to the next power of two (at least `min`) so only a rounded size leaks.
+pub fn pad(data: &mut Vec<u8>, min: usize) {
+    data.resize(data.len().max(min).next_power_of_two(), 0);
 }
 
 /// Returns nonce || ciphertext || tag. `aad` is authenticated but not stored.
@@ -131,7 +132,7 @@ mod tests {
             (CHUNK, CHUNK),
         ] {
             let mut data = vec![1; len];
-            pad(&mut data);
+            pad(&mut data, MIN_PADDED);
             assert_eq!(data.len(), want);
         }
     }
