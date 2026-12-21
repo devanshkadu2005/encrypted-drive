@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     account::{Account, ask, valid_user},
-    crypto::{Key, SpaceKey, derive, open, pad, random, seal},
+    crypto::{Key, MIN_PADDED, SpaceKey, derive, open, pad, random, seal},
     http::Http,
     manifest::Id,
 };
@@ -237,7 +237,7 @@ impl Space {
             _ => None,
         };
         let mut name = postcard::to_stdvec(&self.name)?;
-        pad(&mut name);
+        pad(&mut name, MIN_PADDED);
         let own = postcard::to_stdvec(&Owned {
             epoch,
             key: key.clone(),

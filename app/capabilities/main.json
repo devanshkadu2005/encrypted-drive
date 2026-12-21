@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "The window may call this app's own commands and hear upload progress. Nothing else.",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen"]
+}
