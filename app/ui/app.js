@@ -5,7 +5,7 @@ const $ = (id) => document.getElementById(id);
 const PAGE = 500; // rows added at a time, so that a big space stays quick
 
 let files = [], shown = [], rows = 0;
-let spaces = [], current = null, me = null, creating = false;
+let spaces = [], current = null, me = null, mode = "login";
 
 /** Runs `action` with every control disabled. Errors go to `where`. Returns false if it failed. */
 async function run(where, text, action) {
@@ -234,26 +234,53 @@ function leave() {
   $("user").focus();
 }
 
-function setCreating(on) {
-  creating = on;
-  $("again-row").hidden = $("no-reset").hidden = !on;
-  $("again").required = on;
-  $("login-button").textContent = on ? "Create account" : "Log in";
-  $("switch").textContent = on ? "I have an account" : "Create an account";
+/** What the first screen does: "login", "register" or "recover". */
+function setMode(to) {
+  mode = to;
+  const login = mode === "login", recover = mode === "recover";
+  $("again-row").hidden = login;
+  $("again").required = !login;
+  $("recovery-row").hidden = !recover;
+  $("recovery").required = recover;
+  $("password-label").textContent = recover ? "New password" : "Password";
+  $("login-button").textContent = { login: "Log in", register: "Create account", recover: "Set new password" }[mode];
+  $("switch").textContent = login ? "Create an account" : "Back to login";
+  $("forgot").hidden = !login;
+  if (recover) $("password").value = ""; // a wrong guess, not the new one
+  $("again").value = $("recovery").value = "";
   errorIn("login-form").textContent = "";
 }
 
-$("switch").onclick = () => setCreating(!creating);
+$("switch").onclick = () => setMode(mode === "login" ? "register" : "login");
+$("forgot").onclick = () => setMode("recover");
+
+/** Makes a recovery code and shows it. Errors go to `where`. */
+async function newRecoveryCode(where, password) {
+  if (!await run(where, "Making a recovery code…", async () => { $("recovery-code").textContent = await invoke("new_recovery_code", { password }); })) return false;
+  $("recovery-dialog").showModal();
+  return true;
+}
+$("recovery-dialog").onclose = () => { $("recovery-code").textContent = ""; };
+
+$("recovery-form").onsubmit = async (e) => {
+  e.preventDefault();
+  if (await newRecoveryCode(errorIn("account-dialog"), $("recovery-password").value)) $("recovery-form").reset();
+};
 
 $("login-form").onsubmit = async (e) => {
   e.preventDefault();
   const error = errorIn("login-form");
-  if (creating && $("password").value !== $("again").value) return say(error, "The passwords differ.", true);
+  if (mode !== "login" && $("password").value !== $("again").value) return say(error, "The passwords differ.", true);
   const login = { server: $("server").value.trim(), user: $("user").value.trim(), password: $("password").value };
+  if (mode === "recover") login.code = $("recovery").value;
+  const did = mode;
   let account;
-  if (await run(error, "Checking the password…", async () => { account = await invoke(creating ? "register" : "login", login); })) {
-    setCreating(false);
-    enter(account);
+  if (!await run(error, "Checking…", async () => { account = await invoke(mode, login); })) return;
+  setMode("login");
+  await enter(account);
+  if (did === "recover") say($("message"), "New password set. Every other device is logged out. Your recovery code still works.");
+  if (did === "register" && !await newRecoveryCode($("message"), login.password)) {
+    $("message").textContent += ". Your account works, but has no recovery code yet. Click your name to make one.";
   }
 };
 
@@ -262,6 +289,8 @@ $("account").onclick = () => {
   $("account-server").textContent = me.server;
   $("my-code").textContent = me.code;
   $("password-form").reset();
+  $("recovery-form").reset();
+  for (const d of document.querySelectorAll("#account-dialog details")) d.open = false;
   errorIn("account-dialog").textContent = "";
   $("account-dialog").showModal();
 };
@@ -275,7 +304,7 @@ $("password-form").onsubmit = async (e) => {
   if (await run(error, "Changing…", async () => { account = await invoke("change_password", passwords); })) {
     $("account-dialog").close();
     await enter(account);
-    say($("message"), "Password changed. Every other device is logged out.");
+    say($("message"), "Password changed. Every other device is logged out. Your recovery code is still the same.");
   }
 };
 

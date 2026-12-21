@@ -68,6 +68,9 @@ td button { padding: 3px 9px; margin-left: 4px; }
 dialog { width: min(460px, calc(100vw - 40px)); padding: 22px; border: 1px solid var(--line); border-radius: 10px; background: var(--back); color: var(--text); }
 dialog::backdrop { background: rgb(0 0 0 / .45); }
 dialog[open], dialog form, #compare { display: grid; gap: 12px; }
+#recovery-code { max-width: 23ch; } /* two lines of four groups */
+summary { cursor: pointer; }
+details form { margin-top: 12px; }
 dialog > button, dialog form > button, #compare > button { justify-self: start; }
 #members li { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; }
 #details { max-height: 180px; overflow: auto; color: var(--dim); overflow-wrap: anywhere; }

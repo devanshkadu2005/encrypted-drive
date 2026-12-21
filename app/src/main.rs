@@ -105,6 +105,16 @@ fn change_password(app: State<App>, old: &str, new: &str) -> Reply<Me> {
     app.log_in(account?)
 }
 
+#[tauri::command(async)]
+fn recover(app: State<App>, server: &str, user: &str, code: &str, password: &str) -> Reply<Me> {
+    app.log_in(account::recover(server, user, code, password))
+}
+
+#[tauri::command(async)]
+fn new_recovery_code(app: State<App>, password: &str) -> Reply<String> {
+    app.with(|d| d.account.new_recovery_code(password))
+}
+
 /// Forgets the login here even if the server can't be reached.
 #[tauri::command(async)]
 fn logout(app: State<App>) -> Reply<()> {
@@ -213,6 +223,8 @@ fn main() -> Result<()> {
             register,
             login,
             change_password,
+            recover,
+            new_recovery_code,
             logout,
             spaces,
             create_space,

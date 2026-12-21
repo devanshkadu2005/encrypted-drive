@@ -1,10 +1,14 @@
 //! Accounts: OPAQUE login (RFC 9807) and the encrypted keystore that a new device restores.
 //!
 //! password --OPAQUE--> export key (never leaves the device) --HKDF--> account key, which
-//! encrypts the keystore. Its secrets open the keys of each space (see `space.rs`). The server stores the keystore and can't open it. Someone who steals
-//! the server's data can test password guesses offline, at the price of one Argon2id run each.
+//! encrypts the keystore. Its secrets open the keys of each space (see `space.rs`). The server
+//! stores the keystore and can't open it. Someone who steals the server's data can test password
+//! guesses offline, at the price of one Argon2id run each.
+//!
+//! recovery code --HKDF--> a key that encrypts a second copy of the keystore, and a proof that
+//! the server asks for before handing that copy out. The code is random, so it can't be guessed.
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use argon2::{Algorithm, Argon2, Params, Version};
 use opaque_ke::{
     CipherSuite, ClientLogin, ClientLoginFinishParameters, ClientRegistration,
@@ -15,7 +19,7 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    crypto::{Key, derive, open, seal},
+    crypto::{Key, derive, open, random, seal},
     http::Http,
     manifest::Id,
     space::{Keystore, MAIN},
@@ -95,6 +99,26 @@ pub struct Finish {
     pub message: Vec<u8>,
 }
 
+/// A second copy of the keystore, for whoever knows the recovery code.
+#[derive(Serialize, Deserialize)]
+pub struct Recovery {
+    pub proof: Key,
+    pub keystore: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Recover {
+    pub user: String,
+    pub proof: Key,
+}
+
+/// The server's answer to a right proof: a new session, and the keystore copy.
+#[derive(Serialize, Deserialize)]
+pub struct Recovered {
+    pub token: Key,
+    pub keystore: Vec<u8>,
+}
+
 /// A logged-in device. It can read everything, so whoever stores it must protect it.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Account {
@@ -152,21 +176,63 @@ pub fn login(server: &str, user: &str, password: &str) -> Result<Account> {
     Ok(account)
 }
 
+/// Set a new password with the recovery code, and log every device out. The code keeps working.
+pub fn recover(server: &str, user: &str, code: &str, new: &str) -> Result<Account> {
+    let (proof, key) = recovery_keys(code)?;
+    let request = Recover {
+        user: user.into(),
+        proof,
+    };
+    let answer: Option<Recovered> = ask(&Http::new(server, None)?, "/recovery/use", &request)?;
+    let answer = answer.ok_or_else(|| anyhow!("wrong user name or recovery code"))?;
+    let keystore = open(&key, &recovery_aad(user), &answer.keystore)?;
+    let keystore = postcard::from_bytes(&keystore)?;
+    set_password(server, answer.token, user, new, &keystore)
+}
+
 impl Account {
+    /// Make a recovery code and return it. An earlier one stops working.
+    pub fn new_recovery_code(&self, password: &str) -> Result<String> {
+        // As for a password change, a stolen session is not enough.
+        let fresh = login(&self.server, &self.user, password)?;
+        let code = recovery_code(random());
+        let (proof, key) = recovery_keys(&code)?;
+        let plain = postcard::to_stdvec(&fresh.keystore)?;
+        let recovery = Recovery {
+            proof,
+            keystore: seal(&key, &recovery_aad(&self.user), &plain),
+        };
+        let http = Http::new(&self.server, Some(fresh.token))?;
+        ask::<()>(&http, "/recovery/new", &recovery)
+            .context("no new recovery code, and an earlier one may have stopped working")?;
+        let _ = fresh.logout(); // only tidies up
+        Ok(code)
+    }
+
     /// Change the password and log every other device out. The keystore stays the same.
     pub fn change_password(&self, old: &str, new: &str) -> Result<Account> {
         // The server wants a session from the last few minutes, so a stolen one is not enough.
         let fresh = login(&self.server, &self.user, old)?;
-        let http = Http::new(&self.server, Some(fresh.token))?;
-        let new_record = new_password(&http, "/password/start", &self.user, new, &fresh.keystore)?;
-        ask::<()>(&http, "/password/finish", &new_record)?;
-        login(&self.server, &self.user, new)
+        set_password(&self.server, fresh.token, &self.user, new, &fresh.keystore)
     }
 
     /// End this session on the server.
     pub fn logout(&self) -> Result<()> {
         ask(&Http::new(&self.server, Some(self.token))?, "/logout", &())
     }
+}
+
+fn set_password(
+    server: &str,
+    fresh: Key,
+    user: &str,
+    new: &str,
+    keystore: &Keystore,
+) -> Result<Account> {
+    let http = Http::new(server, Some(fresh))?;
+    let record = new_password(&http, "/password/start", user, new, keystore)?;
+    ask::<()>(&http, "/password/finish", &record)?;
+    login(server, user, new)
 }
 
 fn new_password(
@@ -210,6 +276,32 @@ fn new_password(
 
 fn account_key(export_key: &[u8]) -> Key {
     derive(export_key, b"encrypted-drive/v1/account")
+}
+
+/// 128 random bits, in groups that are easy to copy by hand.
+fn recovery_code(secret: [u8; 16]) -> String {
+    let text = hex::encode(secret);
+    let groups: Vec<_> = (0..8).map(|i| &text[i * 4..i * 4 + 4]).collect();
+    groups.join("-")
+}
+
+/// The proof goes to the server, and the key stays here. Neither gives away the other.
+fn recovery_keys(code: &str) -> Result<(Key, Key)> {
+    let text: String = code
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    let mut secret = [0; 16];
+    hex::decode_to_slice(text, &mut secret)
+        .map_err(|_| anyhow!("a recovery code is 32 characters, only 0-9 and a-f"))?;
+    Ok((
+        derive(&secret, b"encrypted-drive/v1/recovery-proof"),
+        derive(&secret, b"encrypted-drive/v1/recovery-key"),
+    ))
+}
+
+fn recovery_aad(user: &str) -> Vec<u8> {
+    [b"recovery/v1/", user.as_bytes()].concat()
 }
 
 fn keystore_aad(user: &str) -> Vec<u8> {
@@ -269,6 +361,22 @@ mod tests {
         let cheap = Params::new(8 * 1024, 1, 1, None).unwrap();
         let cheap = Argon2::new(Algorithm::Argon2id, Version::V0x13, cheap);
         assert!(!round_trip(&ours, &cheap));
+    }
+
+    #[test]
+    fn recovery_codes() {
+        let code = recovery_code([0xa1; 16]);
+        assert_eq!(code, "a1a1-a1a1-a1a1-a1a1-a1a1-a1a1-a1a1-a1a1");
+        let (proof, key) = recovery_keys(&code).unwrap();
+        assert_ne!(proof, key);
+        // However it was copied.
+        let typed = format!(" {}\n", code.to_uppercase().replace('-', " "));
+        assert_eq!(recovery_keys(&typed).unwrap(), (proof, key));
+        let other = code.replacen('a', "b", 1);
+        assert_ne!(recovery_keys(&other).unwrap(), (proof, key));
+        for bad in ["", "a1a1", &code[1..], &code.replace('1', "l"), "é"] {
+            assert!(recovery_keys(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -37,8 +37,11 @@ Design-time list. Each row gets a measured number or a test when its milestone l
 ## Passwords
 - Someone who copies the server's data can test password guesses offline, at one Argon2id run each (64 MiB, 3 passes). A right guess opens everything.
 - Changing the password doesn't change the space key. A copy of the server's data from before the change still opens with the old password.
+- The server also stores a second copy of the keys, encrypted with a key made from the recovery code. The code is 128 random bits, so it can't be guessed offline. The server sees a proof made from the code when one is made or used, but can't get the key or the code from it.
+- Changing the password doesn't cancel the recovery code. Someone who knew the old password may have made a code of their own. Making a new one cancels it.
+- The server can tell whether an account has a recovery code, and when it is made or used. Others can't: a wrong name, a wrong code and an account without one get the same answer.
 - While sign-up is open, anyone can find out whether a user name is taken. A login attempt doesn't reveal it.
-- Ten failed logins lock a user name for up to 15 minutes, so a stranger can keep someone from logging in. Devices already logged in keep working.
+- Ten failed logins lock a user name for up to 15 minutes, so a stranger can keep someone from logging in. Devices already logged in keep working, and the recovery code ends the lock.
 
 ## Naive search (only with `--naive-index`)
 Each word always becomes the same token, so the server can also tell:

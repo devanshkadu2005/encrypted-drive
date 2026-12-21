@@ -29,14 +29,18 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create an account and log in. A forgotten password can't be reset
+    /// Create an account, log in, and show the recovery code
     Register(Login),
     /// Log in on this device
     Login(Login),
     /// Log out and delete the login file
     Logout,
-    /// Change the password and log out every other device
+    /// Change the password and log out every other device. The recovery code stays the same
     Passwd,
+    /// Set a new password with the recovery code, and log out every other device
+    Recover(Login),
+    /// Make a new recovery code. An earlier one stops working
+    RecoveryCode,
     /// Show your user name and the code others check before sharing with you
     Whoami,
     /// List your spaces and the ones shared with you
@@ -93,7 +97,10 @@ fn main() -> Result<()> {
         Command::Register(Login { user, server }) => {
             check_logged_out(&args.key)?;
             let password = new_password()?;
-            return save(&args.key, &account::register(server, user, &password)?);
+            let account = account::register(server, user, &password)?;
+            save(&args.key, &account)?;
+            return show_recovery_code(&account, &password)
+                .context("the account works, but has no recovery code yet; run `recovery-code`");
         }
         Command::Login(Login { user, server }) => {
             check_logged_out(&args.key)?;
@@ -104,6 +111,18 @@ fn main() -> Result<()> {
             let old = password("Current password: ")?;
             let account = load(&args.key)?.change_password(&old, &new_password()?)?;
             return save(&args.key, &account);
+        }
+        Command::Recover(Login { user, server }) => {
+            check_logged_out(&args.key)?;
+            let code = password("Recovery code: ")?;
+            return save(
+                &args.key,
+                &account::recover(server, user, &code, &new_password()?)?,
+            );
+        }
+        Command::RecoveryCode => {
+            let account = load(&args.key)?;
+            return show_recovery_code(&account, &password("Current password: ")?);
         }
         Command::Logout => {
             // Delete the file even if the server can't be reached.
@@ -120,7 +139,7 @@ fn main() -> Result<()> {
         }
         Command::Whoami => {
             let me = load(&args.key)?.me()?;
-            println!("{}\ncode: {}", me.user, me.code());
+            println!("{}\nsharing code: {}", me.user, me.code());
             return Ok(());
         }
         Command::Spaces => return list_spaces(&load(&args.key)?),
@@ -153,6 +172,8 @@ fn main() -> Result<()> {
         | Command::Login(_)
         | Command::Logout
         | Command::Passwd
+        | Command::Recover(_)
+        | Command::RecoveryCode
         | Command::Whoami
         | Command::Spaces
         | Command::Create { .. }
@@ -251,7 +272,7 @@ fn list_spaces(account: &Account) -> Result<()> {
 
 fn share(account: &Account, space: &Space, user: &str) -> Result<()> {
     let member = account.look_up(user)?;
-    println!("{user}'s code: {}", member.code());
+    println!("{user}'s sharing code: {}", member.code());
     println!("Ask {user} to run `whoami`. If it shows another code, the server is cheating: stop.");
     println!(
         "{user} will be able to read every file in {}, and to find out which words files you \
@@ -276,8 +297,17 @@ fn password(prompt: &str) -> Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).into())
 }
 
+fn show_recovery_code(account: &Account, password: &str) -> Result<()> {
+    println!("recovery code: {}", account.new_recovery_code(password)?);
+    println!(
+        "Write it down and keep it somewhere safe. It is shown only once. Never read it out: anyone who has it can \
+         open your files. Without it, a forgotten password means your files are lost."
+    );
+    Ok(())
+}
+
 fn new_password() -> Result<String> {
-    let new = password("New password (it can't be reset if you forget it): ")?;
+    let new = password("New password: ")?;
     if stdin().is_terminal() {
         ensure!(new == password("Again: ")?, "the passwords differ");
     }
