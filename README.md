@@ -131,6 +131,9 @@ cargo run --release -p drive-cli -- revoke trip bob
 - `crates/drive-server/src/spaces.rs`: who may read and write each space
 - `crates/drive-server/tests/end_to_end.rs`: real client against real server
 
+## My role
+This is a solo project by Devansh Kadu.
+
 ## Checks
 ```
 cargo fmt --all --check
