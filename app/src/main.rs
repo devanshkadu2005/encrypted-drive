@@ -4,6 +4,7 @@
 mod drive;
 
 use std::{
+    fs,
     path::PathBuf,
     sync::{Mutex, MutexGuard},
 };
@@ -13,7 +14,7 @@ use drive::{Drive, FileRow, Found, Picked, SpaceList};
 use drive_core::account::{self, Account};
 use keyring::Entry;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State, Window};
+use tauri::{AppHandle, Emitter, Manager, State, Window};
 use tauri_plugin_dialog::DialogExt;
 
 struct App {
@@ -21,6 +22,8 @@ struct App {
     drive: Mutex<Option<Drive>>,
     /// Where the system keychain keeps the login.
     entry: Entry,
+    /// The folder for the words of all files, encrypted.
+    words: PathBuf,
 }
 
 type Reply<T> = Result<T, String>;
@@ -58,7 +61,7 @@ impl App {
                 .set_secret(&secret)
                 .context("can't use the system keychain")?;
             let me = me(&account)?;
-            *self.lock() = Some(Drive::new(account));
+            *self.lock() = Some(Drive::new(account, self.words.clone()));
             Ok(me)
         };
         start().map_err(|e: anyhow::Error| format!("{e:#}"))
@@ -83,7 +86,7 @@ fn resume(app: State<App>) -> Reply<Option<Me>> {
         };
         let account = postcard::from_bytes(&secret).context("the saved login is damaged")?;
         let me = me(&account)?;
-        *app.lock() = Some(Drive::new(account));
+        *app.lock() = Some(Drive::new(account, app.words.clone()));
         Ok(Some(me))
     };
     start().map_err(|e: anyhow::Error| format!("{e:#}"))
@@ -123,6 +126,8 @@ fn logout(app: State<App>) -> Reply<()> {
         Ok(()) | Err(keyring::Error::NoEntry) => {}
         Err(e) => return Err(format!("can't delete the saved login: {e}")),
     }
+    // Nobody can read them without the login, so failing to delete them does no harm.
+    let _ = fs::remove_dir_all(&app.words);
     let ended = drive.map_or(Ok(()), |d| d.account.logout());
     ended.map_err(|e| format!("logged out here, but the server still has the session: {e:#}"))
 }
@@ -144,6 +149,13 @@ fn create_space(app: State<App>, name: &str) -> Reply<()> {
 #[tauri::command(async)]
 fn open_space(app: State<App>, label: &str) -> Reply<Vec<FileRow>> {
     app.with(|d| d.open(label))
+}
+
+/// Gets the words of all files, so that searching needs no server. The page calls this after
+/// opening a space and after uploads.
+#[tauri::command(async)]
+fn prepare_search(app: State<App>) -> Reply<()> {
+    app.with(|d| d.prepare_search())
 }
 
 #[tauri::command(async)]
@@ -211,13 +223,19 @@ fn revoke(app: State<App>, user: &str) -> Reply<Vec<FileRow>> {
 fn main() -> Result<()> {
     // `drive-app bob` keeps its own login, to try sharing on one computer.
     let profile = std::env::args().nth(1).unwrap_or("login".into());
-    let app = App {
-        drive: Mutex::new(None),
-        entry: Entry::new("encrypted-drive", &profile)?,
-    };
+    let entry = Entry::new("encrypted-drive", &profile)?;
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(app)
+        .setup(move |handle| {
+            // In hex, because a profile could be named like a path.
+            let folder = format!("words-{}", drive::hex(profile.as_bytes()));
+            handle.manage(App {
+                drive: Mutex::new(None),
+                entry,
+                words: handle.path().app_local_data_dir()?.join(folder),
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             resume,
             register,
@@ -229,6 +247,7 @@ fn main() -> Result<()> {
             spaces,
             create_space,
             open_space,
+            prepare_search,
             search,
             pick,
             upload,

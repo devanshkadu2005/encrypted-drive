@@ -5,7 +5,7 @@ const $ = (id) => document.getElementById(id);
 const PAGE = 500; // rows added at a time, so that a big space stays quick
 
 let files = [], shown = [], rows = 0;
-let spaces = [], current = null, me = null, mode = "login";
+let spaces = [], current = null, me = null, mode = "login", waiting = "";
 
 /** Runs `action` with every control disabled. Errors go to `where`. Returns false if it failed. */
 async function run(where, text, action) {
@@ -14,7 +14,8 @@ async function run(where, text, action) {
   for (const c of controls) c.disabled = true;
   where.textContent = "";
   if (where === $("message")) where.hidden = true;
-  const slow = setTimeout(() => progress(text), 300);
+  waiting = text;
+  const slow = setTimeout(() => progress(waiting), 300);
   try {
     await action();
     return true;
@@ -130,7 +131,7 @@ async function add(folder) {
   if (!picked.count) return say($("message"), "That folder is empty.");
   const n = picked.replaces.length;
   if (n && !await confirmed(`${n === 1 ? "This file exists" : `These ${n} files exist`} already. The old contents will be lost.`, "Replace", picked.replaces)) return;
-  if (!await main("Uploading…", async () => showAll(await invoke("upload")))) {
+  if (!await main("Uploading…", async () => { showAll(await invoke("upload")); await prepareSearch(); })) {
     // Files before the error may have been saved.
     const error = $("message").textContent;
     if (await openSpace(current.label)) say($("message"), error, true);
@@ -166,7 +167,15 @@ function openSpace(label) {
     show([], "");
     await loadSpaces();
     showAll(await invoke("open_space", { label: current.label }));
+    await prepareSearch();
   });
+}
+
+/** Gets the words of new files now, so that the server can't tell when you search. */
+function prepareSearch() {
+  waiting = "Getting ready to search…";
+  if (!$("progress").hidden) progress(waiting);
+  return invoke("prepare_search");
 }
 
 // --- sharing ---
@@ -186,6 +195,7 @@ async function revoke(user) {
     await loadSpaces();
     showAll(list);
     showPeople();
+    await prepareSearch();
   });
 }
 
