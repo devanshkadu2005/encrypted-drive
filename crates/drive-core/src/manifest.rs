@@ -29,22 +29,36 @@ pub struct Manifest {
     pub chunks: Vec<ChunkRef>,
     /// [`Words::hash`] of the words this version is indexed under.
     pub words: [u8; 32],
+    /// None unless it is in the bin. Must stay last, see [`Manifest::open`].
+    pub binned: Option<Binned>,
 }
 
-/// The sorted words one version of a file is indexed under. Needed to change or delete the
-/// file, and to search on the device. They are stored apart from the manifest, so listing a
-/// space doesn't download them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Binned {
+    /// In seconds since 1970, by the clock of the device that did it.
+    pub at: u64,
+    /// True if a newer version took its place, false if it was deleted.
+    pub replaced: bool,
+}
+
+/// The sorted words of one version of a file, by where they can be searched. Every list can be
+/// searched on the device, and changing or deleting the file needs them to update the server's
+/// indexes. They are stored apart from the manifest, so listing a space doesn't download them.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Words {
-    /// Empty if the file is not searchable.
     pub mitra: Vec<String>,
-    /// The same for the naive index.
     pub naive: Vec<String>,
+    /// Only on the device. Must stay last, see [`Words::open`].
+    pub device: Vec<String>,
 }
 
 impl Words {
     pub fn hash(&self) -> Result<[u8; 32]> {
-        Ok(*blake3::hash(&postcard::to_stdvec(self)?).as_bytes())
+        let mut plain = postcard::to_stdvec(self)?;
+        if self.device.is_empty() {
+            plain.pop(); // as it was before there was this list
+        }
+        Ok(*blake3::hash(&plain).as_bytes())
     }
 
     pub fn seal(&self, meta: &Key, file: &Id, version: u64) -> Result<Vec<u8>> {
@@ -54,7 +68,9 @@ impl Words {
     }
 
     pub fn open(meta: &Key, file: &Id, version: u64, sealed: &[u8]) -> Result<Self> {
-        let plain = open(meta, &aad(b"words/v1", file, version), sealed)?;
+        let mut plain = open(meta, &aad(b"words/v1", file, version), sealed)?;
+        // Word lists from before there was `device` end before it. A zero reads as none.
+        plain.push(0);
         Ok(postcard::take_from_bytes(&plain)?.0)
     }
 }
@@ -72,7 +88,9 @@ impl Manifest {
     }
 
     pub fn open(meta: &Key, file: &Id, version: u64, sealed: &[u8]) -> Result<Self> {
-        let plain = open(meta, &aad(b"manifest/v4", file, version), sealed)?;
+        let mut plain = open(meta, &aad(b"manifest/v4", file, version), sealed)?;
+        // Manifests from before there was a bin end before `binned`. A zero reads as None.
+        plain.push(0);
         let (manifest, _padding) = postcard::take_from_bytes::<Self>(&plain)?;
         let want = manifest.size.div_ceil(CHUNK as u64).max(1);
         ensure!(
@@ -156,6 +174,7 @@ mod tests {
             size: 3,
             chunks: vec![chunk],
             words: Words::default().hash().unwrap(),
+            binned: None,
         };
         let sealed = m.seal(&meta, &file, 1).unwrap();
         assert_eq!(Manifest::open(&meta, &file, 1, &sealed).unwrap(), m);
@@ -166,10 +185,41 @@ mod tests {
         let words = Words {
             mitra: vec!["pipeline".into()],
             naive: vec![],
+            device: vec!["gas".into()],
         };
         let sealed = words.seal(&meta, &file, 1).unwrap();
         assert_eq!(Words::open(&meta, &file, 1, &sealed).unwrap(), words);
         assert!(Words::open(&meta, &file, 2, &sealed).is_err());
         assert!(Words::open(&meta, &random(), 1, &sealed).is_err());
+    }
+
+    /// Whatever the length of the name, so also when there is no padding.
+    #[test]
+    fn files_from_earlier_versions_still_open() {
+        let (meta, file) = (random(), random());
+        for len in 0..400 {
+            let chunk = ChunkRef {
+                hash: random(),
+                blob: random(),
+                key: random(),
+            };
+            let old = ("x".repeat(len), 3_u64, vec![chunk], [7_u8; 32]);
+            let mut plain = postcard::to_stdvec(&old).unwrap();
+            pad(&mut plain, MIN_MANIFEST);
+            let sealed = seal(&meta, &aad(b"manifest/v4", &file, 1), &plain);
+            let new = Manifest::open(&meta, &file, 1, &sealed).unwrap();
+            assert_eq!((new.name, new.size, new.chunks, new.words), old);
+            assert_eq!(new.binned, None);
+
+            let old = (vec!["y".repeat(len + 1); 10], vec!["z".to_string()]);
+            let mut plain = postcard::to_stdvec(&old).unwrap();
+            let hash = *blake3::hash(&plain).as_bytes();
+            pad(&mut plain, 64);
+            let sealed = seal(&meta, &aad(b"words/v1", &file, 1), &plain);
+            let new = Words::open(&meta, &file, 1, &sealed).unwrap();
+            assert_eq!(new.hash().unwrap(), hash);
+            assert_eq!((new.mitra, new.naive), old);
+            assert!(new.device.is_empty());
+        }
     }
 }

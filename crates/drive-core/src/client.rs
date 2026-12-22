@@ -1,11 +1,15 @@
 //! Sync client: encrypts on this device and talks to the server over HTTP.
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeSet, HashMap},
     fs::{self, File},
     io::{Read, Write},
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    thread,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -14,11 +18,11 @@ use serde::{Deserialize, Serialize};
 use crate::{
     account::Account,
     crypto::{CHUNK, Key, MAX_SEALED_CHUNK, MIN_PADDED, naive_token, open, pad, random, seal},
-    http::Http,
-    keywords,
+    http::{AT_ONCE, Http},
+    keywords::{self, Term},
     manifest::{
-        ChunkRef, Commit, FileChange, Id, Manifest, StoredCounters, StoredManifest, StoredWords,
-        Words,
+        Binned, ChunkRef, Commit, FileChange, Id, Manifest, StoredCounters, StoredManifest,
+        StoredWords, Words,
     },
     mitra::{self, Address, Op, Value},
     space::Space,
@@ -74,40 +78,123 @@ struct SavedWords {
     words: String,
 }
 
-/// Every file, by name.
-pub type Files = HashMap<String, RemoteFile>;
+/// Every file by name, and apart from those, the bin.
+#[derive(Default)]
+pub struct Files {
+    files: HashMap<String, RemoteFile>,
+    /// Deleted files and replaced versions. Several can have the same name.
+    pub bin: HashMap<Id, RemoteFile>,
+}
+
+impl Files {
+    /// What is in the bin, newest first: when it got there, and whether a newer version
+    /// replaced it.
+    pub fn binned(&self) -> Vec<(u64, bool, &RemoteFile)> {
+        let bin = self.bin.values();
+        let mut bin: Vec<_> = bin
+            .filter_map(|f| f.manifest.binned.as_ref().map(|b| (b.at, b.replaced, f)))
+            .collect();
+        bin.sort_by_key(|(at, _, f)| (Reverse(*at), &f.manifest.name, f.id));
+        bin
+    }
+}
+
+impl Deref for Files {
+    type Target = HashMap<String, RemoteFile>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.files
+    }
+}
+
+impl DerefMut for Files {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.files
+    }
+}
+
+/// Where a file's words can be searched.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Index {
+    /// Only on the user's devices. The server gets no index.
+    Device,
+    /// Also on the server, with Mitra.
+    Mitra,
+    /// Also on the server, with the broken naive scheme.
+    Naive,
+}
+
+/// Where the contents of a file come from.
+pub enum Source {
+    File(PathBuf),
+    Memory(Vec<u8>),
+}
 
 pub enum Change {
     Put {
         name: String,
-        path: PathBuf,
+        from: Source,
         /// Words to find the file by. Empty if it should not be searchable.
         keywords: BTreeSet<String>,
-        /// Index the words with the broken naive scheme instead of Mitra.
-        naive: bool,
+        index: Index,
+        /// Put the version this replaces in the bin.
+        keep_old: bool,
     },
-    Remove {
-        name: String,
-    },
+    /// Put a file in the bin.
+    Bin { name: String },
+    /// Take a file out of the bin. If there is a file of that name, it goes into the bin.
+    Restore { id: Id },
+    /// Delete a file for good, without the bin.
+    Remove { name: String },
+    /// Delete something in the bin for good.
+    Purge { id: Id },
 }
 
 impl Change {
-    /// Upload `path` as `name`, searchable if it is text.
+    /// Upload `path` as `name`, searchable if it is text. A version it replaces is kept.
     pub fn put(name: String, path: PathBuf) -> Result<Self> {
         // ponytail: reads a searchable file whole; stream it if huge text files matter.
         let keywords = match keywords::supports(&path) {
             true => {
-                let bytes = fs::read(&path).with_context(|| format!("can't read {path:?}"))?;
+                let bytes = fs::read(&path).with_context(|| Unreadable::new(&path))?;
                 keywords::of_file(&path, &bytes)
             }
             false => BTreeSet::new(),
         };
         Ok(Self::Put {
             name,
-            path,
+            from: Source::File(path),
             keywords,
-            naive: false,
+            index: Index::Device,
+            keep_old: true,
         })
+    }
+}
+
+/// A problem with one file on this device, so the other files can still be uploaded.
+#[derive(Debug)]
+pub(crate) struct Unreadable(String);
+
+impl Unreadable {
+    pub(crate) fn new(path: &Path) -> Self {
+        Self(path.display().to_string())
+    }
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Notes a file that can't be read in `skipped`. Any other error is returned.
+fn skip_unreadable<T>(result: Result<T>, skipped: &mut Vec<String>) -> Result<Option<T>> {
+    match result {
+        Err(e) if e.is::<Unreadable>() => {
+            skipped.push(format!("{e:#}"));
+            Ok(None)
+        }
+        other => other.map(Some),
     }
 }
 
@@ -116,6 +203,8 @@ pub struct Summary {
     pub changed_files: usize,
     pub new_chunks: usize,
     pub reused_chunks: usize,
+    /// Files that couldn't be read, and why. In the drive, nothing about them changed.
+    pub skipped: Vec<String>,
 }
 
 /// Changes whose chunks are uploaded but which are not committed yet.
@@ -124,8 +213,43 @@ struct Batch {
     commit: Commit,
     bytes: usize,
     updates: Vec<(String, Id, Op)>,
-    /// What each name will be after the commit; None if deleted.
+    /// What each name will be after the commit; None if there is no such file.
     after: HashMap<String, Option<RemoteFile>>,
+    /// The same for the bin.
+    bin: HashMap<Id, Option<RemoteFile>>,
+    /// Blobs that something no longer uses. Something else may.
+    dropped: BTreeSet<Id>,
+    /// Encrypted chunks that still have to be sent before the commit.
+    unsent: Vec<(Id, Vec<u8>)>,
+}
+
+impl Batch {
+    /// Whether a change builds on one that is in this batch, and so not committed yet.
+    fn touches(&self, files: &Files, change: &Change) -> bool {
+        match change {
+            Change::Put { name, .. } | Change::Bin { name } | Change::Remove { name } => {
+                self.after.contains_key(name)
+            }
+            Change::Restore { id } | Change::Purge { id } => {
+                let name = files.bin.get(id).map(|f| &f.manifest.name);
+                self.bin.contains_key(id) || name.is_some_and(|n| self.after.contains_key(n))
+            }
+        }
+    }
+
+    fn delete(&mut self, file: &RemoteFile) {
+        self.commit.files.push(FileChange {
+            file: file.id,
+            name: [0; 32], // the file is found by its ID
+            expected_version: file.version,
+            new: None,
+        });
+    }
+
+    fn drop_chunks(&mut self, file: &RemoteFile) {
+        self.dropped
+            .extend(file.manifest.chunks.iter().map(|c| c.blob));
+    }
 }
 
 impl Client {
@@ -162,7 +286,7 @@ impl Client {
     pub fn list(&self) -> Result<Files> {
         let path = format!("{}/manifests", self.root);
         let body = self.http.get(&path, u64::MAX)?;
-        let mut files = HashMap::new();
+        let mut files = Files::default();
         for s in postcard::from_bytes::<Vec<StoredManifest>>(&body)? {
             let manifest =
                 Manifest::open(&self.epoch(s.epoch)?.meta, &s.file, s.version, &s.manifest)?;
@@ -172,7 +296,10 @@ impl Client {
                 manifest,
                 words: None,
             };
-            files.insert(file.manifest.name.clone(), file);
+            match file.manifest.binned {
+                Some(_) => files.bin.insert(file.id, file),
+                None => files.insert(file.manifest.name.clone(), file),
+            };
         }
         Ok(files)
     }
@@ -269,17 +396,12 @@ impl Client {
         });
         let plain = postcard::to_stdvec(&Vec::from_iter(saved))?;
         fs::create_dir_all(dir)?;
-        let tmp = path.with_extension(hex::encode(random::<8>()));
-        let written = fs::write(&tmp, seal(&self.device, &self.device_aad(), &plain))
-            .and_then(|()| fs::rename(&tmp, path));
-        if written.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        Ok(written?)
+        replace_file(path, &seal(&self.device, &self.device_aad(), &plain))
     }
 
     /// Apply changes in order. `files` comes from [`Client::list`] and is kept up to date.
     /// Changes are committed in batches, so after an error the earlier batches are saved.
+    /// Files that can't be read are left out and listed in the summary.
     pub fn apply(
         &self,
         files: &mut Files,
@@ -293,10 +415,11 @@ impl Client {
         let mut summary = Summary::default();
         let mut batch = Batch::default();
         for change in changes {
-            let change = change?;
-            let (Change::Put { name, .. } | Change::Remove { name }) = &change;
-            if batch.after.contains_key(name)
-                || batch.after.len() >= BATCH_FILES
+            let Some(change) = skip_unreadable(change, &mut summary.skipped)? else {
+                continue;
+            };
+            if batch.touches(files, &change)
+                || batch.commit.files.len() >= BATCH_FILES
                 || batch.bytes >= BATCH_BYTES
             {
                 self.commit(files, std::mem::take(&mut batch), &mut summary)?;
@@ -304,32 +427,65 @@ impl Client {
             match change {
                 Change::Put {
                     name,
-                    path,
+                    from,
                     keywords,
-                    naive,
+                    index,
+                    keep_old,
                 } => {
                     let mut words = Words::default();
-                    let list = match naive {
-                        true => &mut words.naive,
-                        false => &mut words.mitra,
+                    let list = match index {
+                        Index::Device => &mut words.device,
+                        Index::Mitra => &mut words.mitra,
+                        Index::Naive => &mut words.naive,
                     };
                     list.extend(keywords);
-                    self.prepare_put(files, &mut batch, &mut summary, name, &path, words)?;
+                    let old = files.get(&name).map(|old| (old, keep_old));
+                    let done = self.prepare_put(old, &mut batch, &mut summary, name, &from, words);
+                    skip_unreadable(done, &mut summary.skipped)?;
+                }
+                Change::Bin { name } => {
+                    let old = named(files, &name)?;
+                    let words = self.words(old)?;
+                    self.keep(&mut batch, old, &words, false)?;
+                    self.index(&mut batch, old.id, &words, &Words::default());
+                    batch.delete(old);
+                    batch.after.insert(name, None);
+                }
+                Change::Restore { id } => {
+                    let kept = binned(files, &id)?;
+                    let words = self.words(kept)?;
+                    let mut manifest = kept.manifest.clone();
+                    manifest.binned = None;
+                    let name = manifest.name.clone();
+                    let restored = match files.get(&name) {
+                        Some(old) => {
+                            let old_words = self.words(old)?;
+                            self.keep(&mut batch, old, &old_words, true)?;
+                            self.index(&mut batch, old.id, &old_words, &words);
+                            self.store(&mut batch, old.id, old.version, manifest, &words)?
+                        }
+                        None => {
+                            let id = random();
+                            self.index(&mut batch, id, &Words::default(), &words);
+                            self.store(&mut batch, id, 0, manifest, &words)?
+                        }
+                    };
+                    batch.after.insert(name, Some(restored));
+                    batch.delete(kept);
+                    batch.bin.insert(id, None);
                 }
                 Change::Remove { name } => {
-                    let old = files
-                        .get(&name)
-                        .with_context(|| format!("no file named {name}"))?;
-                    let blobs = old.manifest.chunks.iter().map(|c| c.blob);
-                    batch.commit.delete.extend(blobs);
+                    let old = named(files, &name)?;
                     self.index(&mut batch, old.id, &self.words(old)?, &Words::default());
-                    batch.commit.files.push(FileChange {
-                        file: old.id,
-                        name: self.name_tag(&name),
-                        expected_version: old.version,
-                        new: None,
-                    });
+                    batch.drop_chunks(old);
+                    batch.delete(old);
                     batch.after.insert(name, None);
+                }
+                Change::Purge { id } => {
+                    let kept = binned(files, &id)?;
+                    batch.drop_chunks(kept);
+                    batch.delete(kept);
+                    batch.bin.insert(id, None);
                 }
             }
         }
@@ -337,23 +493,89 @@ impl Client {
         Ok(summary)
     }
 
+    /// Puts a copy of `file` in the bin, with the same chunks. The bin isn't indexed.
+    fn keep(
+        &self,
+        batch: &mut Batch,
+        file: &RemoteFile,
+        words: &Words,
+        replaced: bool,
+    ) -> Result<()> {
+        let at = SystemTime::now().duration_since(UNIX_EPOCH);
+        let at = at.unwrap_or_default().as_secs();
+        let mut manifest = file.manifest.clone();
+        manifest.binned = Some(Binned { at, replaced });
+        let id = random();
+        let kept = self.store(batch, id, 0, manifest, words)?;
+        batch.bin.insert(id, Some(kept));
+        Ok(())
+    }
+
+    /// Queue the version after `old_version` of a file. 0 creates it.
+    fn store(
+        &self,
+        batch: &mut Batch,
+        id: Id,
+        old_version: u64,
+        manifest: Manifest,
+        words: &Words,
+    ) -> Result<RemoteFile> {
+        let version = old_version + 1;
+        let meta = &self.current().meta;
+        let new = (
+            manifest.seal(meta, &id, version)?,
+            words.seal(meta, &id, version)?,
+        );
+        batch.bytes += new.0.len() + new.1.len();
+        let name = match manifest.binned {
+            None => self.name_tag(&manifest.name),
+            // Unlike any file name, and different for each.
+            Some(_) => self.name_tag(&format!("\0{}", hex::encode(id))),
+        };
+        batch.commit.files.push(FileChange {
+            file: id,
+            name,
+            expected_version: old_version,
+            new: Some(new),
+        });
+        Ok(RemoteFile {
+            id,
+            version,
+            manifest,
+            words: Some(joined(words)),
+        })
+    }
+
+    fn send(&self, unsent: &mut Vec<(Id, Vec<u8>)>) -> Result<()> {
+        at_once(unsent, |(blob, sealed)| {
+            self.http.put(&self.chunk_path(blob), sealed)
+        })?;
+        unsent.clear();
+        Ok(())
+    }
+
+    fn chunk_path(&self, blob: &Id) -> String {
+        format!("{}/chunks/{}", self.root, hex::encode(blob))
+    }
+
+    /// `old` is the version to replace, and whether to keep it in the bin.
     fn prepare_put(
         &self,
-        files: &Files,
+        old: Option<(&RemoteFile, bool)>,
         batch: &mut Batch,
         summary: &mut Summary,
         name: String,
-        path: &Path,
+        from: &Source,
         words: Words,
     ) -> Result<()> {
-        let old = files.get(&name);
+        let (old, keep_old) = old.map_or((None, false), |(old, keep)| (Some(old), keep));
         // Each old blob is reused at most once. Otherwise repeated chunks would end up
         // sharing a blob, and the server would learn that they are equal.
         let mut reusable: HashMap<[u8; 32], Vec<&ChunkRef>> = HashMap::new();
         for c in old.iter().flat_map(|f| &f.manifest.chunks).rev() {
             reusable.entry(c.hash).or_default().push(c);
         }
-        let (size, chunks, uploaded) = self.upload(path, &mut reusable)?;
+        let (size, chunks, uploaded) = self.upload(from, &mut reusable, &mut batch.unsent)?;
         summary.new_chunks += uploaded.len();
         summary.reused_chunks += chunks.len() - uploaded.len();
         batch.commit.add.extend(uploaded);
@@ -363,58 +585,57 @@ impl Client {
             size,
             chunks,
             words: words.hash()?,
+            binned: None,
         };
         if old.is_some_and(|f| f.manifest == manifest) {
             return Ok(());
         }
-        let (id, expected_version) = old.map_or_else(|| (random(), 0), |f| (f.id, f.version));
-        let version = expected_version + 1;
+        let (id, version) = old.map_or_else(|| (random(), 0), |f| (f.id, f.version));
         match old {
             // ponytail: one request per file; ask for many at once if big edits get slow.
-            Some(old) if old.manifest.words != manifest.words => {
-                self.index(batch, id, &self.words(old)?, &words);
+            Some(old) if keep_old || old.manifest.words != manifest.words => {
+                let old_words = self.words(old)?;
+                if keep_old {
+                    self.keep(batch, old, &old_words, true)?;
+                }
+                self.index(batch, id, &old_words, &words);
             }
             Some(_) => {}
             None => self.index(batch, id, &Words::default(), &words),
         }
-        let unused = reusable.into_values().flatten().map(|c| c.blob);
-        batch.commit.delete.extend(unused);
-        let sealed = manifest.seal(&self.current().meta, &id, version)?;
-        let known = Some(joined(&words));
-        let words = words.seal(&self.current().meta, &id, version)?;
-        batch.bytes += sealed.len() + words.len();
-        batch.commit.files.push(FileChange {
-            file: id,
-            name: self.name_tag(&name),
-            expected_version,
-            new: Some((sealed, words)),
-        });
-        let file = RemoteFile {
-            id,
-            version,
-            manifest,
-            words: known,
-        };
+        if let Some(old) = old {
+            batch.drop_chunks(old);
+        }
+        let file = self.store(batch, id, version, manifest, &words)?;
         batch.after.insert(name, Some(file));
         Ok(())
     }
 
-    /// Encrypt and upload the chunks of a file that are not in `reusable`.
+    /// Encrypt and upload the chunks of a file that are not in `reusable`. The last ones wait
+    /// in `unsent`, to go together with those of the next files.
     /// Also returns the IDs of the new blobs.
     fn upload(
         &self,
-        path: &Path,
+        from: &Source,
         reusable: &mut HashMap<[u8; 32], Vec<&ChunkRef>>,
+        unsent: &mut Vec<(Id, Vec<u8>)>,
     ) -> Result<(u64, Vec<ChunkRef>, Vec<Id>)> {
-        let input = File::open(path).with_context(|| format!("can't open {path:?}"))?;
+        let (mut input, path): (Box<dyn Read>, _) = match from {
+            Source::File(path) => {
+                let file = File::open(path).with_context(|| Unreadable::new(path))?;
+                (Box::new(file), path.as_path())
+            }
+            Source::Memory(bytes) => (Box::new(&bytes[..]), Path::new("")),
+        };
         let (mut size, mut chunks, mut uploaded) = (0, Vec::new(), Vec::new());
         let mut plain = Vec::with_capacity(CHUNK);
         loop {
             plain.clear();
-            (&input)
+            input
+                .by_ref()
                 .take(CHUNK as u64)
                 .read_to_end(&mut plain)
-                .with_context(|| format!("can't read {path:?}"))?;
+                .with_context(|| Unreadable::new(path))?;
             if plain.is_empty() && !chunks.is_empty() {
                 break;
             }
@@ -426,8 +647,10 @@ impl Client {
             } else {
                 pad(&mut plain, MIN_PADDED);
                 let (blob, key) = (random(), random());
-                let path = format!("{}/chunks/{}", self.root, hex::encode(blob));
-                self.http.put(&path, &seal(&key, &blob, &plain))?;
+                unsent.push((blob, seal(&key, &blob, &plain)));
+                if unsent.len() >= AT_ONCE {
+                    self.send(unsent)?;
+                }
                 chunks.push(ChunkRef { hash, blob, key });
                 uploaded.push(blob);
             }
@@ -448,6 +671,7 @@ impl Client {
             (added, dropped)
         };
         let (added, dropped) = diff(|w| &w.mitra);
+        batch.bytes += (added.len() + dropped.len()) * size_of::<(Address, Value)>();
         let updates = &mut batch.updates;
         updates.extend(added.into_iter().map(|w| (w, id, Op::Add)));
         updates.extend(dropped.into_iter().map(|w| (w, id, Op::Delete)));
@@ -464,9 +688,20 @@ impl Client {
     }
 
     fn commit(&self, files: &mut Files, mut batch: Batch, summary: &mut Summary) -> Result<()> {
-        if batch.after.is_empty() {
+        if batch.commit.files.is_empty() {
             return Ok(());
         }
+        self.send(&mut batch.unsent)?;
+        // Versions of a file share chunks, so delete only what nothing uses any more.
+        // ponytail: two devices emptying the bin at once can leave a shared blob behind.
+        let staying = files.iter().filter(|f| !batch.after.contains_key(f.0));
+        let kept = files.bin.iter().filter(|f| !batch.bin.contains_key(f.0));
+        let new = batch.after.values().chain(batch.bin.values()).flatten();
+        let left = staying.map(|f| f.1).chain(kept.map(|f| f.1)).chain(new);
+        for chunk in left.flat_map(|f| &f.manifest.chunks) {
+            batch.dropped.remove(&chunk.blob);
+        }
+        batch.commit.delete = batch.dropped.into_iter().collect();
         batch.commit.epoch = self.epochs.len() as u64;
         batch.commit.entries = self.claim(&batch.updates)?;
         // Addresses look random, so sorting hides which entries belong to the same file.
@@ -483,6 +718,12 @@ impl Client {
             match file {
                 Some(file) => files.insert(name, file),
                 None => files.remove(&name),
+            };
+        }
+        for (id, file) in batch.bin {
+            match file {
+                Some(file) => files.bin.insert(id, file),
+                None => files.bin.remove(&id),
             };
         }
         Ok(())
@@ -544,8 +785,8 @@ impl Client {
         Ok(new)
     }
 
-    /// Names of the files containing each word, by asking the server through Mitra. It sees
-    /// less with [`find`].
+    /// Names of the files containing each word, by asking the server through Mitra. Only finds
+    /// files uploaded with [`Index::Mitra`]. The server sees less with [`find`].
     pub fn search(&self, files: &Files, words: &[String]) -> Result<Vec<Vec<String>>> {
         let epochs = (1..).zip(&self.epochs);
         let counters = epochs.map(|(n, e)| Ok((&e.mitra, self.counters(n, e)?.1)));
@@ -600,35 +841,67 @@ impl Client {
 
     fn write_chunks(&self, manifest: &Manifest, output: &mut File) -> Result<()> {
         let mut left = manifest.size;
-        for c in &manifest.chunks {
-            let path = format!("{}/chunks/{}", self.root, hex::encode(c.blob));
-            let sealed = self.http.get(&path, MAX_SEALED_CHUNK as u64)?;
-            let plain = open(&c.key, &c.blob, &sealed)?;
-            let len = left.min(CHUNK as u64);
-            let data = plain.get(..len as usize).context("chunk is too short")?;
-            output.write_all(data)?;
-            left -= len;
+        for chunks in manifest.chunks.chunks(AT_ONCE) {
+            let plain = at_once(chunks, |c| {
+                let path = self.chunk_path(&c.blob);
+                let sealed = self.http.get(&path, MAX_SEALED_CHUNK as u64)?;
+                open(&c.key, &c.blob, &sealed)
+            })?;
+            for plain in plain {
+                let len = left.min(CHUNK as u64);
+                let data = plain.get(..len as usize).context("chunk is too short")?;
+                output.write_all(data)?;
+                left -= len;
+            }
         }
         output.sync_all()?;
         Ok(())
     }
 }
 
-/// Every file in `paths`, looking inside folders. Sorted, so runs are repeatable.
-pub fn walk(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
+/// Runs `f` on all items at the same time. Returns the results in order, or the first error.
+// ponytail: each round waits for its slowest chunk; keep a queue going if that gets noticeable.
+fn at_once<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R> + Sync) -> Result<Vec<R>> {
+    thread::scope(|s| {
+        let running = items.iter().map(|item| s.spawn(|| f(item)));
+        let running = Vec::from_iter(running);
+        let results = running.into_iter().map(|t| t.join().expect("no panic"));
+        results.collect()
+    })
+}
+
+/// Leaves the old file as it was if this fails.
+pub(crate) fn replace_file(path: &Path, contents: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(hex::encode(random::<8>()));
+    let written = fs::write(&tmp, contents).and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(written?)
+}
+
+/// Every file in `paths`, looking inside folders, and the folders that can't be opened, with
+/// the reason. Sorted, so runs are repeatable.
+pub fn walk(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
+    let (mut files, mut skipped) = (Vec::new(), Vec::new());
     for path in paths {
-        if path.is_dir() {
-            let entries: std::io::Result<Vec<_>> =
-                fs::read_dir(path)?.map(|e| Ok(e?.path())).collect();
-            let mut entries = entries?;
-            entries.sort();
-            files.extend(walk(&entries)?);
-        } else {
+        if !path.is_dir() {
             files.push(path.clone());
+            continue;
+        }
+        let entries: std::io::Result<Vec<_>> =
+            fs::read_dir(path).and_then(|dir| dir.map(|e| Ok(e?.path())).collect());
+        match entries {
+            Ok(mut entries) => {
+                entries.sort();
+                let inside = walk(&entries);
+                files.extend(inside.0);
+                skipped.extend(inside.1);
+            }
+            Err(e) => skipped.push(format!("{}: {e}", path.display())),
         }
     }
-    Ok(files)
+    (files, skipped)
 }
 
 /// In a shared space someone else picks the file names. They must not control a terminal, or
@@ -642,13 +915,13 @@ pub fn printable(name: &str) -> String {
 }
 
 /// Names of the files containing each word, without asking the server. Needs
-/// [`Client::load_words`]. Also finds files that were uploaded for the naive index.
+/// [`Client::load_words`]. It doesn't matter which index the files were uploaded for.
 pub fn find(files: &Files, words: &[String]) -> Result<Vec<Vec<String>>> {
     // ponytail: reads through all words, 8 MiB for 10,000 emails; map words to files if slow.
     let search = |word: &String| {
         let word = format!("{GAP}{}{GAP}", word.to_lowercase());
         let mut names = Vec::new();
-        for (name, file) in files {
+        for (name, file) in files.iter() {
             let words = file.words.as_ref().context("the words are not loaded")?;
             if words.contains(&word) {
                 names.push(name.clone());
@@ -660,9 +933,35 @@ pub fn find(files: &Files, words: &[String]) -> Result<Vec<Vec<String>>> {
     words.iter().map(search).collect()
 }
 
+/// Names of the files that have each term in their contents, or anywhere in their name or
+/// folder. Works like [`find`] otherwise.
+pub fn find_anywhere(files: &Files, terms: &[Term]) -> Result<Vec<BTreeSet<String>>> {
+    let normal: Vec<_> = files.keys().map(|n| (n, keywords::normal(n))).collect();
+    let search = |term: &Term| {
+        let mut names = BTreeSet::new();
+        if term.in_contents {
+            names.extend(find(files, std::slice::from_ref(&term.text))?.remove(0));
+        }
+        let by_name = normal.iter().filter(|(_, n)| n.contains(&term.text));
+        names.extend(by_name.map(|(name, _)| name.to_string()));
+        Ok(names)
+    };
+    terms.iter().map(search).collect()
+}
+
+fn named<'a>(files: &'a Files, name: &str) -> Result<&'a RemoteFile> {
+    let file = files.get(name);
+    file.with_context(|| format!("no file named {name}"))
+}
+
+fn binned<'a>(files: &'a Files, id: &Id) -> Result<&'a RemoteFile> {
+    files.bin.get(id).context("that is not in the bin any more")
+}
+
 fn joined(words: &Words) -> String {
     let mut out = String::from(GAP);
-    for word in words.mitra.iter().chain(&words.naive) {
+    let lists = [&words.mitra, &words.naive, &words.device];
+    for word in lists.into_iter().flatten() {
         out.extend([word, GAP.encode_utf8(&mut [0; 4]) as &str]);
     }
     out

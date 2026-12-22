@@ -7,8 +7,12 @@
 //! The owner's copy of a key is encrypted under a secret from the keystore, and a member's copy
 //! is wrapped to the member's public key with age. Anyone can wrap a key to a public key, so
 //! the owner never accepts a key that arrived that way. Otherwise the server could pick it.
+//!
+//! A server restored from a backup may list people again whose access had ended. The owner's
+//! device remembers who had access, takes it away again and starts a new epoch, so nothing is
+//! uploaded under the old key.
 
-use std::str::FromStr;
+use std::{collections::BTreeMap, fs, io::ErrorKind, path::PathBuf, str::FromStr};
 
 use age::{pq, secrecy::ExposeSecret};
 use anyhow::{Context, Result, anyhow, ensure};
@@ -16,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     account::{Account, ask, valid_user},
+    client::replace_file,
     crypto::{Key, MIN_PADDED, SpaceKey, derive, open, pad, random, seal},
     http::Http,
     manifest::Id,
@@ -23,6 +28,7 @@ use crate::{
 
 /// The space every account starts with.
 pub const MAIN: &str = "main";
+const SEEN: &[u8] = b"device-spaces/v1";
 
 /// The secrets of an account. They never change, and the server only has them encrypted.
 #[derive(Serialize, Deserialize, Clone)]
@@ -156,6 +162,19 @@ pub struct Spaces {
     /// Owners of spaces that can't be opened. Anyone can share rubbish with anyone, and that
     /// must not lock people out of their own files.
     pub unreadable: Vec<String>,
+    /// Own spaces that the server had an older state of. This was just repaired.
+    pub rolled_back: Vec<String>,
+}
+
+/// What to tell the user about [`Spaces::rolled_back`].
+pub const ROLLED_BACK: &str = "The server went back to older data, perhaps from a backup. People \
+    whose access you had ended are still kept out. Files and shares added since then may be gone.";
+
+/// The latest state of an own space that this device knows of.
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Seen {
+    version: u64,
+    members: Vec<Member>,
 }
 
 fn aad(what: &str, space: &Id, n: u64) -> Vec<u8> {
@@ -269,8 +288,73 @@ impl Account {
         Http::new(&self.server, Some(self.token))
     }
 
+    fn seen_file(&self) -> Option<PathBuf> {
+        Some(self.device.as_ref()?.join("spaces"))
+    }
+
+    /// What this device remembers. Nothing if the file is missing, damaged or someone else's.
+    fn seen(&self) -> Result<BTreeMap<Id, Seen>> {
+        let Some(path) = self.seen_file() else {
+            return Ok(BTreeMap::new());
+        };
+        let sealed = match fs::read(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            sealed => sealed.with_context(|| format!("can't read {path:?}"))?,
+        };
+        let plain = open(&self.keystore.device_key(), SEEN, &sealed);
+        let seen = plain.and_then(|plain| Ok(postcard::from_bytes(&plain)?));
+        Ok(seen.unwrap_or_default())
+    }
+
+    /// Never replaces what is known by something older.
+    fn remember(&self, spaces: &[Space]) -> Result<()> {
+        let Some(path) = self.seen_file() else {
+            return Ok(());
+        };
+        let mut seen = self.seen()?;
+        let mut changed = false;
+        for space in spaces {
+            let known = seen.get(&space.id).map_or(0, |s| s.version);
+            if let Some(members) = &space.members
+                && known < space.version
+            {
+                let (version, members) = (space.version, members.clone());
+                seen.insert(space.id, Seen { version, members });
+                changed = true;
+            }
+        }
+        if changed {
+            let sealed = seal(
+                &self.keystore.device_key(),
+                SEEN,
+                &postcard::to_stdvec(&seen)?,
+            );
+            fs::create_dir_all(path.parent().context("no folder")?)
+                .map_err(Into::into)
+                .and_then(|()| replace_file(&path, &sealed))
+                .with_context(|| {
+                    format!("can't remember on this device who has access: {path:?}")
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Takes access away again from everyone who no longer had it in `seen`.
+    fn repair(&self, space: &Space, seen: &Seen) -> Result<Space> {
+        let mut members = own_members(space)?;
+        members.retain(|m| seen.members.contains(m));
+        let mut space = self.update(space, members.clone(), true)?;
+        // The other devices must see a version that is newer than the one they know.
+        while space.version <= seen.version {
+            space = self.update(&space, members.clone(), false)?;
+        }
+        Ok(space)
+    }
+
     /// Own spaces, and spaces others share with this account.
     pub fn spaces(&self) -> Result<Spaces> {
+        // Read first: another program on this device may change a space in the meantime.
+        let seen = self.seen()?;
         let body = self.http()?.get("/spaces", u64::MAX)?;
         let mut spaces = Spaces::default();
         for stored in postcard::from_bytes::<Vec<StoredSpace>>(&body)? {
@@ -279,13 +363,29 @@ impl Account {
                 Err(_) => spaces.unreadable.push(stored.owner),
             }
         }
+        for space in &mut spaces.readable {
+            let Some((seen, members)) = seen.get(&space.id).zip(space.members.as_ref()) else {
+                continue;
+            };
+            let same = seen.version == space.version && seen.members == *members;
+            if seen.version >= space.version && !same {
+                *space = self.repair(space, seen)?;
+                spaces.rolled_back.push(space.label());
+            }
+        }
+        self.remember(&spaces.readable)?;
         spaces.readable.sort_by_key(Space::label);
         Ok(spaces)
     }
 
+    /// Fails once after the server went back to older data, so that nobody misses it.
     pub fn space(&self, label: &str) -> Result<Space> {
-        let spaces = self.spaces()?.readable;
-        let found = spaces.into_iter().find(|s| s.label() == label);
+        let spaces = self.spaces()?;
+        ensure!(
+            spaces.rolled_back.is_empty(),
+            "{ROLLED_BACK} Nothing was done; check your files, then try again."
+        );
+        let found = spaces.readable.into_iter().find(|s| s.label() == label);
         found.with_context(|| format!("no space named {label}"))
     }
 
@@ -338,7 +438,7 @@ impl Account {
             member.user
         );
         members.push(member);
-        self.update(space, members, false)
+        self.update(space, members, false).map(drop)
     }
 
     /// Stop sharing with `user`. Nothing added from now on is readable with the keys they have.
@@ -347,10 +447,10 @@ impl Account {
         let before = members.len();
         members.retain(|m| m.user != user);
         ensure!(members.len() < before, "not shared with {user}");
-        self.update(space, members, true)
+        self.update(space, members, true).map(drop)
     }
 
-    fn update(&self, old: &Space, members: Vec<Member>, rotate: bool) -> Result<()> {
+    fn update(&self, old: &Space, members: Vec<Member>, rotate: bool) -> Result<Space> {
         let mut new = old.clone();
         new.version += 1;
         new.members = Some(members);
@@ -361,7 +461,8 @@ impl Account {
             self.send(&new, rotate)?,
             "the space was changed by another device at the same time; try again"
         );
-        Ok(())
+        self.remember(std::slice::from_ref(&new))?;
+        Ok(new)
     }
 }
 

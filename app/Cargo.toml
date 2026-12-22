@@ -8,21 +8,33 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[lib]
+# Android loads the app as a library.
+name = "drive_app_lib"
+crate-type = ["cdylib", "rlib"]
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
-tauri-build = "2"
+tauri-build = { version = "2", features = [] }
 
 [dependencies]
 anyhow = "1.0.105"
 drive-core = { path = "../crates/drive-core" }
-keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 postcard = { version = "1.1.3", features = ["use-std"] }
 serde = { version = "1.0.230", features = ["derive"] }
-tauri = "2"
+tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-native-keyring-store = "2"
+keyring-core = "1"
+tauri-plugin-fs = "2"
 
 [dev-dependencies]
 axum = "0.8.9"

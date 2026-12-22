@@ -2,17 +2,19 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, viewport-fit=cover">
   <title>Encrypted Drive</title>
   <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
 </head>
 <body>
   <div id="progress" role="status" hidden></div>
+  <div id="drop" hidden></div>
 
   <main id="login" hidden>
     <form id="login-form">
       <h1>Encrypted Drive</h1>
-      <p>Your files are encrypted on this computer, and searching happens here too. The server can't read them or see what you search for.</p>
+      <p>Your files are encrypted on this device, and searching happens here too. The server can't read them or see what you search for.</p>
       <label>User name <input id="user" required autocomplete="off" autocapitalize="none" spellcheck="false"></label>
       <label id="recovery-row" hidden>Recovery code <input id="recovery" autocomplete="off" spellcheck="false"></label>
       <label><span id="password-label">Password</span> <input id="password" type="password" required minlength="12"></label>
@@ -36,15 +38,17 @@
     <main>
       <header>
         <h1 id="title"></h1>
+        <button id="bin">Bin</button>
         <button id="people">Share</button>
         <button id="add-folder">Add folder</button>
         <button id="add-files" class="primary">Add files</button>
       </header>
       <form id="search-form" role="search">
-        <input id="search" type="search" placeholder="Search inside your text files and emails" aria-label="Search">
+        <input id="search" type="search" placeholder="Search file names, and inside text files and emails" aria-label="Search">
         <button>Search</button>
       </form>
       <p id="message" role="alert" hidden></p>
+      <ol id="path" aria-label="Folder" hidden></ol>
       <p id="summary"></p>
       <div id="scroll">
         <table>
@@ -55,6 +59,17 @@
       </div>
     </main>
   </div>
+
+  <dialog id="bin-dialog" aria-labelledby="bin-title">
+    <h2 id="bin-title">Bin</h2>
+    <p id="bin-note"></p>
+    <ul id="binned"></ul>
+    <p class="error" role="alert"></p>
+    <div class="row">
+      <button class="close">Close</button>
+      <button id="empty-bin" class="danger">Empty the bin</button>
+    </div>
+  </dialog>
 
   <dialog id="people-dialog" aria-labelledby="people-title">
     <h2 id="people-title">Who can read this space</h2>
@@ -67,7 +82,7 @@
       <p>The server says this is their sharing code:</p>
       <p id="code" class="code"></p>
       <p>Ask them, in person or on a call, to open their account in this app and read theirs out. <strong>If the codes differ, the server is cheating. Don't share.</strong></p>
-      <p>They will be able to read every file in this space, and to find out which words files you deleted from it contained.</p>
+      <p>They will be able to read every file in this space, and to find out which words files you deleted from it contained. That includes files in its bin, until you empty it.</p>
       <button id="share" class="primary">The codes match, share</button>
     </section>
     <p class="error" role="alert"></p>
@@ -104,7 +119,7 @@
   <dialog id="recovery-dialog" aria-labelledby="recovery-title">
     <h2 id="recovery-title">Write down your recovery code</h2>
     <p id="recovery-code" class="code"></p>
-    <p>It is shown only once. Keep it somewhere safe, away from this computer. Never read it out to anyone: whoever has it can open your files.</p>
+    <p>It is shown only once. Keep it somewhere safe, away from this device. Never read it out to anyone: whoever has it can open your files.</p>
     <p class="warning">If you lose both your password and this code, your files are lost.</p>
     <button class="close primary">I've written it down</button>
   </dialog>

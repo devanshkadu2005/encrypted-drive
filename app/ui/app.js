@@ -1,11 +1,25 @@
 "use strict";
 // File and user names come from other people, so they only ever go into textContent.
-const { invoke } = window.__TAURI__.core;
 const $ = (id) => document.getElementById(id);
 const PAGE = 500; // rows added at a time, so that a big space stays quick
 
 let files = [], shown = [], rows = 0;
+let folder = ""; // the one on the screen, like "trip/old"
 let spaces = [], current = null, me = null, mode = "login", waiting = "";
+let phone = false; // where folders cannot be picked
+
+/** Calls a command of the app. */
+async function invoke(...call) {
+  const ask = window.__TAURI__.core.invoke;
+  // On Android, tao before 0.37.3 can miss that an answer is ready, mostly after another app's
+  // screen, and keeps it until the next one. So ask for something small until it is here.
+  const nudge = navigator.userAgent.includes("Android") && setInterval(ask, 500, "phone");
+  try {
+    return await ask(...call);
+  } finally {
+    clearInterval(nudge);
+  }
+}
 
 /** Runs `action` with every control disabled. Errors go to `where`. Returns false if it failed. */
 async function run(where, text, action) {
@@ -60,10 +74,11 @@ function item(...children) {
 }
 
 /** Asks in our own dialog, because `confirm()` can't list files. */
-function confirmed(question, yes, details = []) {
+function confirmed(question, yes, details = [], danger = true) {
   const dialog = $("confirm-dialog");
   $("question").textContent = question;
   $("yes").textContent = yes;
+  $("yes").className = danger ? "danger" : "primary";
   $("details").replaceChildren(...details.map((d) => item(d)));
   dialog.returnValue = "";
   dialog.showModal();
@@ -96,9 +111,10 @@ function showMore() {
   for (const file of shown.slice(rows, rows + PAGE)) {
     const tr = document.createElement("tr");
     const cells = [0, 1, 2].map(() => tr.insertCell());
-    cells[0].textContent = file.shown;
+    cells[0].append(file.files ? button(file.shown, () => openFolder(file.name), "folder") : file.shown);
     cells[1].textContent = size(file.size);
-    cells[2].append(button("Download", () => download(file)));
+    cells[2].append(button("Download", () => (file.files ? downloadFolder : download)(file)));
+    cells[2].lastChild.hidden = phone && !!file.files;
     if (mine) cells[2].append(button("Delete", () => remove(file), "danger"));
     $("files").append(tr);
   }
@@ -107,11 +123,49 @@ function showMore() {
   $("more").textContent = `Show more (${shown.length - rows} left)`;
 }
 
+/** Shows the current folder, or the closest one above it that still exists. */
 function showAll(list = files) {
   files = list;
   $("search").value = "";
-  const count = files.length === 1 ? "1 file" : `${files.length} files`;
-  show(files, files.length ? count : "No files here yet.");
+  while (folder && !files.some((f) => f.name.startsWith(folder + "/"))) folder = parent(folder);
+  const start = folder && folder + "/";
+  const inside = files.filter((f) => f.name.startsWith(start));
+  const folders = new Map(), single = [];
+  for (const file of inside) {
+    const end = file.name.indexOf("/", start.length);
+    // Both names have the same length, because only single characters get replaced.
+    if (end < 0) { single.push({ ...file, shown: file.shown.slice(start.length) }); continue; }
+    const name = file.name.slice(0, end);
+    if (!folders.has(name)) folders.set(name, { name, shown: file.shown.slice(start.length, end), size: 0, files: [] });
+    folders.get(name).size += file.size;
+    folders.get(name).files.push(file.name);
+  }
+  showPath();
+  show([...folders.values(), ...single], inside.length ? counted(inside.length) : phone ? "No files here yet." : "No files here yet. Drop some here, or use the buttons above.");
+}
+
+const counted = (n) => (n === 1 ? "1 file" : `${n} files`);
+const parent = (path) => path.slice(0, Math.max(path.lastIndexOf("/"), 0));
+
+function openFolder(path) {
+  folder = path;
+  showAll();
+}
+
+/** The folders above the current one, to go back to. */
+function showPath() {
+  const steps = [];
+  for (let path = folder; path; path = parent(path)) steps.unshift(path);
+  const shownAs = files.find((f) => f.name.startsWith(folder + "/"))?.shown ?? "";
+  $("path").hidden = !folder;
+  $("path").replaceChildren();
+  if (!folder) return;
+  $("path").append(item(button(current?.label ?? "", () => openFolder(""), "link")), ...steps.map((path) => {
+    const name = shownAs.slice(path.lastIndexOf("/") + 1, path.length);
+    const step = button(name, () => openFolder(path), "link");
+    if (path === folder) step.setAttribute("aria-current", "location");
+    return item(step);
+  }));
 }
 
 function download(file) {
@@ -120,22 +174,91 @@ function download(file) {
   });
 }
 
-async function remove(file) {
-  if (!await confirmed(`Delete ${file.shown}? This can't be undone.`, "Delete")) return;
-  main("Deleting…", async () => showAll(await invoke("remove", { name: file.name })));
+function downloadFolder(file) {
+  main("Downloading…", async () => {
+    const path = await invoke("download_folder", { folder: file.name });
+    if (path) say($("message"), `Saved ${counted(file.files.length)} in ${path}`);
+  });
 }
 
-async function add(folder) {
+async function remove(file) {
+  if (file.files && !await confirmed(`Move the folder ${file.shown}, with ${counted(file.files.length)}, to the bin?`, "Move to the bin")) return;
+  main("Deleting…", async () => {
+    showAll(await invoke("remove", { names: file.files ?? [file.name] }));
+    say($("message"), `${file.shown} is in the bin now.`);
+  });
+}
+
+// --- bin ---
+
+async function showBin() {
+  const bin = await invoke("bin");
+  const shared = current.members.length ? " People you share this space with can still open them." : "";
+  $("bin-note").textContent = bin.length ? `Deleted files and replaced versions stay here until you delete them for good.${shared}` : "The bin is empty.";
+  $("empty-bin").hidden = !bin.length;
+  $("binned").replaceChildren(...bin.slice(0, PAGE).map((file) => {
+    const about = document.createElement("span");
+    const when = document.createElement("small");
+    when.textContent = `${file.replaced ? "Replaced" : "Deleted"} ${new Date(file.at * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}, ${size(file.size)}`;
+    about.append(file.shown, when);
+    return item(about, button("Restore", () => restore(file)), button("Delete", () => purge(file), "danger"));
+  }));
+  if (bin.length > PAGE) $("binned").append(item(`and ${bin.length - PAGE} older ones`));
+}
+
+const changeBin = (text, action) => run(errorIn("bin-dialog"), text, async () => { await action(); await showBin(); });
+
+function restore(file) {
+  changeBin("Restoring…", async () => {
+    showAll(await invoke("restore", { id: file.id }));
+    await prepareSearch();
+  });
+}
+
+async function purge(file) {
+  const question = file ? `Delete ${file.shown} for good? This can't be undone.` : "Delete everything in the bin for good? This can't be undone.";
+  if (await confirmed(question, "Delete for good")) changeBin("Deleting…", () => invoke("purge", { id: file?.id ?? null }));
+}
+
+$("bin").onclick = () => main("Opening…", async () => {
+  errorIn("bin-dialog").textContent = "";
+  await showBin();
+  $("bin-dialog").showModal();
+});
+$("empty-bin").onclick = () => purge(null);
+
+async function add(from) {
   let picked = null;
-  if (!await main("Reading…", async () => { picked = await invoke("pick", { folder }); }) || !picked) return;
-  if (!picked.count) return say($("message"), "That folder is empty.");
+  if (!await main("Reading…", async () => { picked = await invoke("pick", { from, into: folder }); }) || !picked) return;
+  let skipped = picked.skipped;
+  const boxes = picked.mailboxes;
+  if (boxes.length && !await confirmed(`The emails in ${boxes.length === 1 ? "this mailbox" : "these mailboxes"} will be added one by one, in the folder Mail, so that you can search them. Those you have already are left out.`, "Add emails", boxes, false)) return;
+  if (!picked.count && !boxes.length) return skipped.length ? saySkipped(skipped) : say($("message"), "That folder is empty.");
   const n = picked.replaces.length;
-  if (n && !await confirmed(`${n === 1 ? "This file exists" : `These ${n} files exist`} already. The old contents will be lost.`, "Replace", picked.replaces)) return;
-  if (!await main("Uploading…", async () => { showAll(await invoke("upload")); await prepareSearch(); })) {
+  if (n && !await confirmed(`${n === 1 ? "This file exists" : `These ${n} files exist`} already. Where the contents differ, the old ones go to the bin.`, "Replace", picked.replaces)) return;
+  let done;
+  const uploaded = await main("Uploading…", async () => {
+    done = await invoke("upload");
+    skipped = skipped.concat(done.skipped);
+    showAll(done.files);
+    await prepareSearch();
+  });
+  if (uploaded) {
+    if (skipped.length) saySkipped(skipped);
+    else if (boxes.length) say($("message"), `Added ${done.emails[0]} emails to the folder Mail. ${done.emails[1]} were there already.`);
+  } else {
     // Files before the error may have been saved.
-    const error = $("message").textContent;
-    if (await openSpace(current.label)) say($("message"), error, true);
+    const error = $("message").textContent, was = folder;
+    if (await openSpace(current.label)) {
+      openFolder(was);
+      say($("message"), error, true);
+    }
   }
+}
+
+function saySkipped(skipped) {
+  const more = skipped.length > 10 ? [`and ${skipped.length - 10} more`] : [];
+  say($("message"), ["Not uploaded:", ...skipped.slice(0, 10), ...more].join("\n"), true);
 }
 
 // --- spaces ---
@@ -143,6 +266,7 @@ async function add(folder) {
 async function loadSpaces() {
   const list = await invoke("spaces");
   spaces = list.readable;
+  if (list.warning) say($("message"), list.warning, true);
   const broken = list.unreadable;
   $("unreadable").hidden = !broken.length;
   $("unreadable").textContent = `Can't open a space shared by ${broken.join(", ")}: its keys are damaged or not meant for you.`;
@@ -157,13 +281,15 @@ async function loadSpaces() {
   }));
   const mine = current.members != null;
   $("title").textContent = current.label;
-  for (const id of ["people", "add-folder", "add-files"]) $(id).hidden = !mine;
+  for (const id of ["bin", "people", "add-folder", "add-files"]) $(id).hidden = !mine || (phone && id === "add-folder");
 }
 
 function openSpace(label) {
   return main("Opening…", async () => {
     current = { label };
     files = [];
+    folder = "";
+    showPath();
     show([], "");
     await loadSpaces();
     showAll(await invoke("open_space", { label: current.label }));
@@ -350,23 +476,41 @@ $("search-form").onsubmit = (e) => {
     const found = await invoke("search", { text });
     const names = new Set(found.names);
     const list = files.filter((f) => names.has(f.name));
-    const count = list.length === 1 ? "1 file contains" : `${list.length} files contain`;
+    const count = list.length === 1 ? "1 file matches" : `${list.length} files match`;
+    $("path").hidden = true;
     show(list, `${count} ${found.words.join(" and ")}`);
   });
 };
 $("search").oninput = () => { if (!$("search").value) showAll(); };
 
-$("add-files").onclick = () => add(false);
-$("add-folder").onclick = () => add(true);
+$("add-files").onclick = () => add("files");
+$("add-folder").onclick = () => add("folders");
 $("more").onclick = showMore;
 for (const b of document.querySelectorAll(".close")) b.onclick = () => b.closest("dialog").close();
 
-window.__TAURI__.event.listen("progress", ({ payload: [done, total] }) => progress(`Uploading ${done + 1} of ${total}…`));
+const { listen } = window.__TAURI__.event;
+listen("progress", ({ payload: [doing, done, total] }) => progress(total ? `${doing} ${done + 1} of ${total}…` : `Adding emails, ${done} so far…`));
+
+const canDrop = () => current?.members != null && !$("app").hidden && !$("add-files").disabled && !document.querySelector("dialog[open]");
+const dropping = (on) => { $("drop").hidden = !on; };
+listen("tauri://drag-enter", () => {
+  $("drop").textContent = `Drop to add to ${$("path").lastElementChild?.textContent || current?.label}`;
+  dropping(canDrop());
+});
+listen("tauri://drag-leave", () => dropping(false));
+listen("dropped", () => {
+  dropping(false);
+  if (canDrop()) add("dropped");
+});
 
 (async () => {
   let account = null;
   $("login").hidden = false;
-  await run(errorIn("login-form"), "Starting…", async () => { account = await invoke("resume"); });
+  await run(errorIn("login-form"), "Starting…", async () => {
+    phone = await invoke("phone");
+    if (phone) $("server").value = "https://";
+    account = await invoke("resume");
+  });
   if (account) enter(account);
   else $("user").focus();
 })();

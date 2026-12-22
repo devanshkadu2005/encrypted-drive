@@ -9,4 +9,4 @@ __pycache__/
 *.key-tmp
 *.key-words/
 /server-data/
-/app/gen/
+/app/gen/schemas/

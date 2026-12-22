@@ -75,7 +75,9 @@ Rebuilding the index on each revocation would close the [known leak](docs/LEAKAG
 | New device until the first search answer, 10,000 emails | about 0.2 s |
 
 ## Storage
-26 MiB of emails take **about 180 MiB** on the server, 7 times as much:
+By default the server gets no index. 5,000 emails (8.8 MiB) then take **47 MiB**, 5 times as much, and 70 MiB with `--index-on-server` (one run each, 2026-12-22).
+
+The rest of this section was measured with the index. 26 MiB of emails take about 180 MiB on the server, 7 times as much:
 
 | | MiB |
 |---|---|
