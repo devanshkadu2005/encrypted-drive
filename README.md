@@ -9,7 +9,9 @@ Accounts, upload, download, delete, search, sharing and revoking work in a deskt
 **This is unaudited student work. Don't trust it with files you can't afford to leak or lose.**
 
 ## See it work
-[97-second video](video/demo.mp4). Its screens are redrawn; the results come from `make demo`, the attack lab, the [benchmarks](BENCHMARKS.md) and a trial of the app.
+https://github.com/user-attachments/assets/1737ca20-ba1b-455c-af2e-916100c65fc2
+
+The video is 97 seconds long, also [in the repo](video/demo.mp4). Its screens are redrawn; the results come from `make demo`, the attack lab, the [benchmarks](BENCHMARKS.md) and a trial of the app.
 
 ```
 make demo
