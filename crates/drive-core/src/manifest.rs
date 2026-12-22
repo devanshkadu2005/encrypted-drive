@@ -32,7 +32,8 @@ pub struct Manifest {
 }
 
 /// The sorted words one version of a file is indexed under. Needed to change or delete the
-/// file, so they are stored apart from the manifest, and listing a space doesn't download them.
+/// file, and to search on the device. They are stored apart from the manifest, so listing a
+/// space doesn't download them.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Words {
     /// Empty if the file is not searchable.
@@ -129,7 +130,7 @@ pub struct StoredManifest {
     pub manifest: Vec<u8>,
 }
 
-/// Answer of `GET /spaces/{space}/words/{file}`.
+/// Part of the answer of `POST /spaces/{space}/words`.
 #[derive(Serialize, Deserialize)]
 pub struct StoredWords {
     pub version: u64,

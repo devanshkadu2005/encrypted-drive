@@ -134,7 +134,7 @@ pub fn app(data: &Path, options: Options) -> anyhow::Result<Router> {
     Ok(Router::new()
         .route("/spaces/{space}/chunks/{id}", chunks.get(get_chunk))
         .route("/spaces/{space}/manifests", get(list))
-        .route("/spaces/{space}/words/{file}", get(get_words))
+        .route("/spaces/{space}/words", post(get_words))
         .route("/spaces/{space}/commit", post(commit))
         .route(
             "/spaces/{space}/counters/{epoch}",
@@ -252,16 +252,15 @@ async fn list(State(s): Shared, access: Reader) -> Reply<Vec<u8>> {
     .await
 }
 
-/// Only for changing files, so members don't need it.
-async fn get_words(
-    State(s): Shared,
-    access: Writer,
-    UrlPath((_, file)): UrlPath<(String, String)>,
-) -> Reply<Vec<u8>> {
-    let file = parse_hex(&file)?;
+async fn get_words(State(s): Shared, access: Reader, body: Bytes) -> Reply<Vec<u8>> {
+    let files: Vec<Id> = parse(&body)?;
+    // Sorted, so that asking for one file a million times can't fill the memory.
+    if !files.is_sorted_by(|a, b| a < b) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     blocking(move || {
-        let words = s.words(access.space, &file).map_err(internal)?;
-        postcard::to_stdvec(&words.ok_or(StatusCode::NOT_FOUND)?).map_err(internal)
+        let words = s.words(access.space, &files).map_err(internal)?;
+        postcard::to_stdvec(&words).map_err(internal)
     })
     .await
 }
@@ -393,20 +392,25 @@ impl Store {
         rows.collect()
     }
 
-    fn words(&self, space: i64, file: &Id) -> rusqlite::Result<Option<StoredWords>> {
+    /// One answer per file, in order. None if there is no such file.
+    fn words(&self, space: i64, files: &[Id]) -> rusqlite::Result<Vec<Option<StoredWords>>> {
         let db = self.db.lock().unwrap();
-        db.prepare_cached(
+        let mut query = db.prepare_cached(
             "SELECT version, epoch, words FROM manifests JOIN words USING (space, file)
              WHERE space = ?1 AND file = ?2",
-        )?
-        .query_row((space, file), |r| {
-            Ok(StoredWords {
-                version: r.get::<_, i64>(0)? as u64,
-                epoch: r.get::<_, i64>(1)? as u64,
-                words: r.get(2)?,
-            })
-        })
-        .optional()
+        )?;
+        let mut words = |file| {
+            query
+                .query_row((space, file), |r| {
+                    Ok(StoredWords {
+                        version: r.get::<_, i64>(0)? as u64,
+                        epoch: r.get::<_, i64>(1)? as u64,
+                        words: r.get(2)?,
+                    })
+                })
+                .optional()
+        };
+        files.iter().map(&mut words).collect()
     }
 
     fn naive_search(&self, space: i64, token: &[u8; 32]) -> rusqlite::Result<Vec<Id>> {

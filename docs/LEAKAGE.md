@@ -26,7 +26,24 @@ Design-time list. Each row gets a measured number or a test when its milestone l
 | Whether an edit changed the words | The client asks for a file's old word list only if the words differ |
 | Timing | When each upload, download, edit and delete happens |
 
-## To the server: on search
+## To the server: when a device gets ready to search
+Searching happens on the device unless you ask for `--on-server`. The device fetches the encrypted word lists it doesn't have yet: the app when it opens a space and after uploads, the command line when it searches.
+
+| Leak | Detail |
+|---|---|
+| Which files are new to the device | It asks for the word list of every file whose words it doesn't have. From that the server can tell when the device last did this |
+| That a search happens | Command line only, and only from the list of files and any new word lists being fetched. The app sends nothing when it searches |
+| Access pattern | Which files are then downloaded |
+
+It asks for all files, also those without words, so this doesn't show which files are searchable. Nothing depends on the words you search for. The attacks below need the server to see a search, so they have nothing to work on. A test and `make demo` check that the server saw none.
+
+The index for `--on-server` is still sent with every upload, so everything listed under "on upload, edit and delete" applies either way.
+
+## On the device
+- The words of all files are kept on disk, encrypted with a key from the account's keystore. Someone with the disk but not the login learns the number of spaces, and roughly how many words each has.
+- Logging out deletes them. Until then they include spaces that were later revoked.
+
+## To the server: on search with `--on-server`
 | Leak | Detail |
 |---|---|
 | Entries per keyword | Number of addresses requested, and how many came from each upload and epoch |
@@ -63,7 +80,7 @@ Each word always becomes the same token, so the server can also tell:
 - Any logged-in user can check whether a user name exists, and can share a space with anyone without asking them.
 
 ## Attacks
-Share of searches the server works out. 5,000 sent Enron emails, 500 searches drawn by word frequency from the victim's 3,000 most common words, 12 planted emails. Setup: [attack-lab](../attack-lab/README.md).
+Share of `--on-server` searches the server works out. 5,000 sent Enron emails, 500 searches drawn by word frequency from the victim's 3,000 most common words, 12 planted emails. Setup: [attack-lab](../attack-lab/README.md).
 
 | Attack | Naive scheme | Mitra |
 |---|---|---|

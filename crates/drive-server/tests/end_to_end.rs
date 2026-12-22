@@ -14,10 +14,10 @@ use std::{
 use axum::{extract::Request, http::StatusCode, middleware, response::IntoResponse};
 use drive_core::{
     account::{self, Account, Hello},
-    client::{Change, Client, Files, Summary},
+    client::{Change, Client, Files, Summary, find},
     crypto::{CHUNK, MAX_SEALED_CHUNK, SpaceKey, derive, random},
     keywords,
-    manifest::{Commit, StoredCounters},
+    manifest::{Commit, StoredCounters, StoredWords},
     space::{MAIN, Space},
 };
 use drive_server::Options;
@@ -415,6 +415,7 @@ fn random_history(seed: u64, steps: usize) {
     let bob = s.user("bob");
     let mut shared = false;
     let all = WORDS.map(String::from);
+    let (mine, bobs) = (s.path("words"), s.path("bobs words"));
     for step in 0..steps {
         let client = s.client();
         let mut files = client.list().unwrap();
@@ -463,9 +464,19 @@ fn random_history(seed: u64, steps: usize) {
         }
         assert_eq!(bob.space("owner/main").is_ok(), shared);
 
-        let readers = [Some(s.client()), shared.then(|| open(&bob, "owner/main"))];
-        for reader in readers.into_iter().flatten() {
-            let found = reader.search(&reader.list().unwrap(), &all).unwrap();
+        let readers = [
+            Some((s.client(), &mine)),
+            shared.then(|| (open(&bob, "owner/main"), &bobs)),
+        ];
+        for (reader, saved) in readers.into_iter().flatten() {
+            let mut files = reader.list().unwrap();
+            let found = reader.search(&files, &all).unwrap();
+            reader.load_words(&mut files, saved).unwrap();
+            assert_eq!(
+                find(&files, &all).unwrap(),
+                found,
+                "seed {seed}, step {step}"
+            );
             for (word, found) in WORDS.iter().zip(found) {
                 let has = |(_, words): &(&String, &BTreeSet<&str>)| words.contains(word);
                 let want: Vec<_> = plain.iter().filter(has).map(|(n, _)| n.clone()).collect();
@@ -547,6 +558,141 @@ fn listing_does_not_download_the_keywords() {
     assert!(error.to_string().contains("changed by another"), "{error}");
 }
 
+/// Files with their words, and how many requests getting the words took.
+fn loaded(s: &Setup, client: &Client, dir: &Path) -> anyhow::Result<(Files, i64)> {
+    let mut files = client.list()?;
+    s.crash.after_requests.store(1_000_000, SeqCst);
+    let result = client.load_words(&mut files, dir);
+    let left = s.crash.after_requests.swap(-1, SeqCst);
+    result.map(|()| (files, 1_000_000 - left))
+}
+
+fn found(files: &Files, word: &str) -> Vec<String> {
+    find(files, &[word.into()]).unwrap().remove(0)
+}
+
+#[test]
+fn searching_on_the_device_tells_the_server_nothing() {
+    let s = Setup::new();
+    let (client, dir) = (s.client(), s.path("words"));
+    s.put_indexed("a", b"1", "gas pipeline");
+    s.put_indexed("photo", b"2", "");
+    let naive = s.change("weak", b"3", "gas", true);
+    client.apply(&mut client.list().unwrap(), [naive]).unwrap();
+    let files = client.list().unwrap();
+    assert!(
+        find(&files, &["gas".into()]).is_err(),
+        "not an empty answer"
+    );
+
+    let (files, requests) = loaded(&s, &client, &dir).unwrap();
+    assert_eq!(requests, 1);
+    assert_eq!(found(&files, "GAS"), ["a", "weak"]);
+    assert_eq!(found(&files, "pipeline"), ["a"]);
+    for part in ["pipe", "line", "gas pipeline", "", "price"] {
+        assert!(found(&files, part).is_empty(), "{part:?}");
+    }
+    assert!(s.seen("seen_lookups").is_empty());
+
+    // What stays on the disk is encrypted, and enough for the next time.
+    let saved = files_in(&dir);
+    assert_eq!(saved.len(), 1);
+    let bytes = fs::read(&saved[0]).unwrap();
+    assert!(!bytes.windows(3).any(|w| w == b"gas"));
+    assert!(!bytes.windows(8).any(|w| w == b"pipeline"));
+    let (files, requests) = loaded(&s, &s.client(), &dir).unwrap();
+    assert_eq!((requests, found(&files, "gas").len()), (0, 2));
+
+    // Only new versions are asked for. The other lists are broken now, which nobody notices.
+    let other = "file != (SELECT file FROM manifests WHERE version = 2)";
+    s.put_indexed("a", b"1", "oil");
+    let broken = format!("UPDATE words SET words = x'00' WHERE {other}");
+    assert_eq!(s.db().execute(&broken, []).unwrap(), 2);
+    let (files, requests) = loaded(&s, &client, &dir).unwrap();
+    assert_eq!((requests, found(&files, "gas")), (1, vec!["weak".into()]));
+    assert_eq!(found(&files, "oil"), ["a"]);
+    assert_eq!(loaded(&s, &client, &dir).unwrap().1, 0, "it was saved");
+
+    // A damaged copy, or someone else's, is not used: everything is asked for again.
+    let good = fs::read(&saved[0]).unwrap();
+    let mut bad = good.clone();
+    bad[100] ^= 1;
+    for bad in [bad, vec![], b"x".repeat(100)] {
+        fs::write(&saved[0], bad).unwrap();
+        assert!(loaded(&s, &client, &dir).is_err(), "broken lists");
+        fs::write(&saved[0], &good).unwrap();
+        assert_eq!(loaded(&s, &client, &dir).unwrap().1, 0);
+    }
+
+    // Files that are gone are forgotten here too.
+    s.db().execute("DELETE FROM words", []).unwrap();
+    s.db().execute("DELETE FROM manifests", []).unwrap();
+    assert!(found(&loaded(&s, &client, &dir).unwrap().0, "oil").is_empty());
+    assert!(fs::read(&saved[0]).unwrap().len() < 50);
+}
+
+/// The second version 2 of a file must not be searched by the words of the first.
+#[test]
+fn a_restored_server_does_not_leave_old_words_on_the_device() {
+    let s = Setup::new();
+    let (client, dir) = (s.client(), s.path("words"));
+    s.put_indexed("a", b"1", "gas");
+    let copy = "CREATE TABLE m AS SELECT * FROM manifests; CREATE TABLE w AS SELECT * FROM words";
+    s.db().execute_batch(copy).unwrap();
+    s.put_indexed("a", b"1", "oil");
+    let files = loaded(&s, &client, &dir).unwrap().0;
+    assert_eq!((files["a"].version, found(&files, "oil").len()), (2, 1));
+    let restore = "DELETE FROM manifests; INSERT INTO manifests SELECT * FROM m;
+                   DELETE FROM words; INSERT INTO words SELECT * FROM w";
+    s.db().execute_batch(restore).unwrap();
+    s.put_indexed("a", b"1", "price");
+    let files = loaded(&s, &client, &dir).unwrap().0;
+    assert_eq!((files["a"].version, found(&files, "price").len()), (2, 1));
+    assert!(found(&files, "oil").is_empty());
+}
+
+#[test]
+fn a_cut_off_download_of_words_goes_on_where_it_stopped() {
+    let s = Setup::new();
+    let (client, dir) = (s.client(), s.path("words"));
+    let word = |i: usize| if i.is_multiple_of(2) { "gas" } else { "" };
+    let changes = (0..1001).map(|i| s.change(&format!("{i}"), b"", word(i), false));
+    client.apply(&mut client.list().unwrap(), changes).unwrap();
+    let mut files = client.list().unwrap();
+    s.crash.after_requests.store(1, SeqCst);
+    assert!(client.load_words(&mut files, &dir).is_err());
+    assert!(find(&files, &["gas".into()]).is_err(), "not half an answer");
+
+    // Someone changes a file between listing and loading: an error, never a wrong answer.
+    let (files, requests) = loaded(&s, &client, &dir).unwrap();
+    assert_eq!((requests, found(&files, "gas").len()), (1, 501));
+    let mut stale = client.list().unwrap();
+    s.put_indexed("0", b"", "oil");
+    let error = client.load_words(&mut stale, &s.path("new")).unwrap_err();
+    assert!(error.to_string().contains("changed by another"), "{error}");
+    let mut stale = client.list().unwrap();
+    s.remove("0");
+    assert!(client.load_words(&mut stale, &s.path("new")).is_err());
+}
+
+#[test]
+fn a_device_knows_the_words_it_uploaded_itself() {
+    let s = Setup::new();
+    let (client, dir) = (s.client(), s.path("words"));
+    let mut files = loaded(&s, &client, &dir).unwrap().0;
+    let new = [("a", "gas"), ("b", "gas oil")].map(|(n, t)| s.change(n, b"x", t, false));
+    client.apply(&mut files, new).unwrap();
+    assert_eq!(found(&files, "gas"), ["a", "b"]);
+    client
+        .apply(&mut files, [Ok(Change::Remove { name: "a".into() })])
+        .unwrap();
+    assert_eq!(found(&files, "gas"), ["b"]);
+    s.crash.after_requests.store(0, SeqCst); // any request would fail
+    client.load_words(&mut files, &dir).unwrap();
+    s.crash.after_requests.store(-1, SeqCst);
+    assert_eq!(loaded(&s, &client, &dir).unwrap().1, 0, "it was saved");
+}
+
 #[test]
 fn a_client_keeps_its_counter_table_until_it_changes() {
     let s = Setup::new();
@@ -624,7 +770,7 @@ fn crashing_history(seed: u64, steps: usize) {
         s.crash.after_requests.store(-1, SeqCst);
 
         let reader = s.client();
-        let files = reader.list().unwrap();
+        let mut files = reader.list().unwrap();
         let stored: i64 = s
             .db()
             .query_row("SELECT count(*) FROM manifests", [], |r| r.get(0))
@@ -652,6 +798,12 @@ fn crashing_history(seed: u64, steps: usize) {
         }
         plain = after;
         let found = reader.search(&files, &all).unwrap();
+        reader.load_words(&mut files, &s.path("words")).unwrap();
+        assert_eq!(
+            find(&files, &all).unwrap(),
+            found,
+            "seed {seed}, step {step}"
+        );
         for (word, found) in WORDS.iter().zip(found) {
             let has = |(_, words): &(&String, &BTreeSet<&str>)| words.contains(word);
             let want: Vec<_> = plain.iter().filter(has).map(|(n, _)| n.clone()).collect();
@@ -880,7 +1032,7 @@ fn every_data_route_needs_a_login() {
         ("PUT", format!("{root}/chunks/{id}")),
         ("GET", format!("{root}/chunks/{id}")),
         ("GET", format!("{root}/manifests")),
-        ("GET", format!("{root}/words/{id}")),
+        ("POST", format!("{root}/words")),
         ("POST", format!("{root}/commit")),
         ("GET", format!("{root}/counters/1")),
         ("POST", format!("{root}/counters/1")),
@@ -926,6 +1078,25 @@ fn users_cannot_touch_each_other() {
     );
     let error = mallory.share(&update, s.account.me().unwrap());
     assert!(error.unwrap_err().to_string().contains("nothing by that"));
+
+    let file = postcard::to_stdvec(&[s.client().list().unwrap()["a"].id].to_vec()).unwrap();
+    let words = |root: &str| s.status("POST", &format!("{root}/words"), Some(mallory.token), &file);
+    assert_eq!(words(&s.root()), 404);
+    // Nor through a space of her own.
+    let url = &mallory.server;
+    let own = hex::encode(mallory.space(MAIN).unwrap().id);
+    let request = ureq::post(format!("{url}/spaces/{own}/words")).header(
+        "Authorization",
+        format!("Bearer {}", hex::encode(mallory.token)),
+    );
+    let answer = request.send(&file).unwrap().body_mut().read_to_vec();
+    let nothing = postcard::to_stdvec(&vec![None::<StoredWords>]).unwrap();
+    assert_eq!(answer.unwrap(), nothing);
+    // Asking for one file many times over could fill the server's memory.
+    let id = s.client().list().unwrap()["a"].id;
+    let twice = postcard::to_stdvec(&vec![id, id]).unwrap();
+    let path = format!("{}/words", s.root());
+    assert_eq!(s.status("POST", &path, Some(s.account.token), &twice), 400);
 
     let blob = s.client().list().unwrap()["a"].manifest.chunks[0].blob;
     let mine = format!("/spaces/{}", hex::encode(mallory.space(MAIN).unwrap().id));
@@ -1059,7 +1230,6 @@ fn a_member_can_read_and_search_but_not_write() {
 
     // The server refuses too, whatever the client does.
     let root = s.root();
-    let file = hex::encode(files["a"].id);
     let commit = postcard::to_stdvec(&Commit::default()).unwrap();
     let claim = postcard::to_stdvec(&StoredCounters::default()).unwrap();
     for (method, path, body) in [
@@ -1070,7 +1240,6 @@ fn a_member_can_read_and_search_but_not_write() {
         ),
         ("POST", format!("{root}/commit"), &commit),
         ("POST", format!("{root}/counters/1"), &claim),
-        ("GET", format!("{root}/words/{file}"), &vec![]),
     ] {
         assert_eq!(
             s.status(method, &path, Some(bob.token), body),

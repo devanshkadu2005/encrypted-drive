@@ -86,7 +86,7 @@ class Experiment:
             list(pool.map(self.put, sorted((DATA / "victim").iterdir())))
         common = most_common(self.victim)
         words = random.Random("searches").choices(list(common), weights=common.values(), k=SEARCHES)
-        self.cli("search", *self.flags, *words)
+        self.cli("search", *(self.flags or ["--on-server"]), *words)
         db = sqlite3.connect(self.dir / "server" / "drive.db")
         view = self.view(db)
         first = view.searches()
@@ -122,7 +122,7 @@ class Experiment:
             out[name]["share of index decoded with no search"] = round(decoded, 3)
 
         # Victim: the same searches again.
-        self.cli("search", *self.flags, *words)
+        self.cli("search", *(self.flags or ["--on-server"]), *words)
         again = view.searches()[len(first) :]
         for name in planted:
             out[name]["planted before the search, or search repeated"] = score(
