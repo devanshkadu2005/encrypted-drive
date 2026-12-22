@@ -9,7 +9,7 @@ Accounts, upload, download, delete, search, sharing and revoking work in a deskt
 **This is unaudited student work. Don't trust it with files you can't afford to leak or lose.**
 
 ## See it work
-[90-second video](video/demo.mp4). It was made before searching moved to the device, so the server does the searching in it. Its screens are redrawn; the results come from `make demo` and the attack lab.
+[97-second video](video/demo.mp4). Its screens are redrawn; the results come from `make demo`, the attack lab, the [benchmarks](BENCHMARKS.md) and a trial of the app.
 
 ```
 make demo
