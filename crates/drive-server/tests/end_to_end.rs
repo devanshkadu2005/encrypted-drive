@@ -48,6 +48,8 @@ fn start(data: &Path, options: Options, crash: &Arc<Crash>) -> (String, tokio::r
         let answer_lost = crash.answer_lost.load(SeqCst);
         async move {
             if dies && !answer_lost {
+                // Or the connection closes, and a later request that reuses it fails too.
+                let _ = axum::body::to_bytes(request.into_body(), usize::MAX).await;
                 return StatusCode::IM_A_TEAPOT.into_response();
             }
             let response = next.run(request).await;
