@@ -9,6 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     account::Account,
@@ -26,6 +27,10 @@ use crate::{
 /// A commit is sent once it holds this many files or manifest bytes.
 const BATCH_FILES: usize = 1000;
 const BATCH_BYTES: usize = 16 * 1024 * 1024;
+/// Word lists asked for at once. Most take 4 KiB.
+const WORDS_AT_ONCE: usize = 1000;
+/// Before and after each word in [`RemoteFile::words`]. Never part of a word.
+const GAP: char = '\0';
 
 /// Reads one space, and writes to it if this account owns it.
 pub struct Client {
@@ -36,6 +41,9 @@ pub struct Client {
     writable: bool,
     /// Oldest first. Everything new goes into the last one.
     epochs: Vec<Epoch>,
+    space: Id,
+    /// Encrypts the word lists kept on this device.
+    device: Key,
 }
 
 /// The keys of one epoch.
@@ -52,6 +60,18 @@ pub struct RemoteFile {
     pub id: Id,
     pub version: u64,
     pub manifest: Manifest,
+    /// All words in one string, which takes far less memory than one string per word. None
+    /// until [`Client::load_words`].
+    words: Option<String>,
+}
+
+/// The words of one file, as kept on this device.
+#[derive(Serialize, Deserialize)]
+struct SavedWords {
+    file: Id,
+    /// Same as in the manifest, or the words are out of date.
+    hash: [u8; 32],
+    words: String,
 }
 
 /// Every file, by name.
@@ -123,6 +143,8 @@ impl Client {
             owner: space.owner.clone(),
             writable: space.members.is_some(),
             epochs: epochs.collect(),
+            space: space.id,
+            device: account.keystore.device_key(),
         })
     }
 
@@ -148,6 +170,7 @@ impl Client {
                 id: s.file,
                 version: s.version,
                 manifest,
+                words: None,
             };
             files.insert(file.manifest.name.clone(), file);
         }
@@ -163,14 +186,96 @@ impl Client {
 
     /// The words a file is indexed under.
     pub fn words(&self, file: &RemoteFile) -> Result<Words> {
-        let path = format!("{}/words/{}", self.root, hex::encode(file.id));
-        let stored: StoredWords = postcard::from_bytes(&self.http.get(&path, u64::MAX)?)?;
-        ensure!(
-            stored.version == file.version,
-            "a file was changed by another upload at the same time; try again"
-        );
-        let meta = &self.epoch(stored.epoch)?.meta;
-        Words::open(meta, &file.id, file.version, &stored.words)
+        Ok(self.words_of(&[file])?.remove(0))
+    }
+
+    /// The same for many files, which must be sorted by ID.
+    fn words_of(&self, files: &[&RemoteFile]) -> Result<Vec<Words>> {
+        let wanted: Vec<Id> = files.iter().map(|f| f.id).collect();
+        let path = format!("{}/words", self.root);
+        let answers = self.http.ask(&path, &postcard::to_stdvec(&wanted)?)?;
+        let answers: Vec<Option<StoredWords>> = postcard::from_bytes(&answers)?;
+        ensure!(answers.len() == files.len(), "wrong number of answers");
+        let open = |(file, stored): (&&RemoteFile, Option<StoredWords>)| {
+            let stored = stored
+                .filter(|s| s.version == file.version)
+                .context("a file was changed by another upload at the same time; try again")?;
+            let meta = &self.epoch(stored.epoch)?.meta;
+            let words = Words::open(meta, &file.id, file.version, &stored.words)?;
+            ensure!(words.hash()? == file.manifest.words, "wrong word list");
+            Ok(words)
+        };
+        files.iter().zip(answers).map(open).collect()
+    }
+
+    /// Get the words of every file, so that [`find`] can search them on this device. Asks the
+    /// server for the lists that are not in `dir` yet, and keeps them there, encrypted.
+    ///
+    /// It asks for the lists of all files, even those without words. Otherwise the server
+    /// would learn which ones those are.
+    pub fn load_words(&self, files: &mut Files, dir: &Path) -> Result<()> {
+        let path = dir.join(hex::encode(self.space));
+        // Missing or damaged: download everything again.
+        let saved = self.read_saved(&path).unwrap_or_default();
+        let mut outdated = saved.len() != files.len();
+        let mut saved: HashMap<Id, SavedWords> = saved.into_iter().map(|s| (s.file, s)).collect();
+        let mut missing = Vec::new();
+        for file in files.values_mut() {
+            let saved = saved
+                .remove(&file.id)
+                .filter(|s| s.hash == file.manifest.words);
+            outdated |= saved.is_none();
+            if file.words.is_none() {
+                file.words = saved.map(|s| s.words);
+            }
+            if file.words.is_none() {
+                missing.push(file);
+            }
+        }
+        missing.sort_unstable_by_key(|f| f.id);
+        let result = missing.chunks_mut(WORDS_AT_ONCE).try_for_each(|files| {
+            let files_ref: Vec<_> = files.iter().map(|f| &**f).collect();
+            let words = self.words_of(&files_ref)?;
+            for (file, words) in files.iter_mut().zip(words) {
+                file.words = Some(joined(&words));
+            }
+            Ok(())
+        });
+        if outdated {
+            // Also after an error, so that trying again goes on from here. Failing to save
+            // costs nothing but another download.
+            let _ = self.save_words(files, dir, &path);
+        }
+        result
+    }
+
+    fn device_aad(&self) -> Vec<u8> {
+        [b"device-words/v1", &self.space[..]].concat()
+    }
+
+    fn read_saved(&self, path: &Path) -> Result<Vec<SavedWords>> {
+        let plain = open(&self.device, &self.device_aad(), &fs::read(path)?)?;
+        Ok(postcard::from_bytes(&plain)?)
+    }
+
+    // ponytail: writes all words again after any change, about 8 MiB for 10,000 emails.
+    fn save_words(&self, files: &Files, dir: &Path, path: &Path) -> Result<()> {
+        let saved = files.values().filter_map(|f| {
+            Some(SavedWords {
+                file: f.id,
+                hash: f.manifest.words,
+                words: f.words.clone()?,
+            })
+        });
+        let plain = postcard::to_stdvec(&Vec::from_iter(saved))?;
+        fs::create_dir_all(dir)?;
+        let tmp = path.with_extension(hex::encode(random::<8>()));
+        let written = fs::write(&tmp, seal(&self.device, &self.device_aad(), &plain))
+            .and_then(|()| fs::rename(&tmp, path));
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(written?)
     }
 
     /// Apply changes in order. `files` comes from [`Client::list`] and is kept up to date.
@@ -275,6 +380,7 @@ impl Client {
         let unused = reusable.into_values().flatten().map(|c| c.blob);
         batch.commit.delete.extend(unused);
         let sealed = manifest.seal(&self.current().meta, &id, version)?;
+        let known = Some(joined(&words));
         let words = words.seal(&self.current().meta, &id, version)?;
         batch.bytes += sealed.len() + words.len();
         batch.commit.files.push(FileChange {
@@ -287,6 +393,7 @@ impl Client {
             id,
             version,
             manifest,
+            words: known,
         };
         batch.after.insert(name, Some(file));
         Ok(())
@@ -437,7 +544,8 @@ impl Client {
         Ok(new)
     }
 
-    /// Names of the files containing each word, through Mitra.
+    /// Names of the files containing each word, by asking the server through Mitra. It sees
+    /// less with [`find`].
     pub fn search(&self, files: &Files, words: &[String]) -> Result<Vec<Vec<String>>> {
         let epochs = (1..).zip(&self.epochs);
         let counters = epochs.map(|(n, e)| Ok((&e.mitra, self.counters(n, e)?.1)));
@@ -531,6 +639,33 @@ pub fn printable(name: &str) -> String {
             || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     };
     name.replace(tricky, "\u{fffd}")
+}
+
+/// Names of the files containing each word, without asking the server. Needs
+/// [`Client::load_words`]. Also finds files that were uploaded for the naive index.
+pub fn find(files: &Files, words: &[String]) -> Result<Vec<Vec<String>>> {
+    // ponytail: reads through all words, 8 MiB for 10,000 emails; map words to files if slow.
+    let search = |word: &String| {
+        let word = format!("{GAP}{}{GAP}", word.to_lowercase());
+        let mut names = Vec::new();
+        for (name, file) in files {
+            let words = file.words.as_ref().context("the words are not loaded")?;
+            if words.contains(&word) {
+                names.push(name.clone());
+            }
+        }
+        names.sort();
+        Ok(names)
+    };
+    words.iter().map(search).collect()
+}
+
+fn joined(words: &Words) -> String {
+    let mut out = String::from(GAP);
+    for word in words.mitra.iter().chain(&words.naive) {
+        out.extend([word, GAP.encode_utf8(&mut [0; 4]) as &str]);
+    }
+    out
 }
 
 fn names(files: &Files, hits: &BTreeSet<Id>) -> Vec<String> {

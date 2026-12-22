@@ -1,13 +1,28 @@
 # Benchmarks
 
-**Short version:** for one person's files, downloading an encrypted index and searching it on the device beats Mitra on speed, traffic and leakage. Proton does this for [mail](https://proton.me/blog/engineering-message-content-search), and for file names in its [drive](https://github.com/ProtonMail/WebClients/tree/main/applications/drive/src/app/modules/search/internal). Mitra only starts to save download size at around 100,000 emails, and it saves half.
+**Short version:** for one person's files, searching on the device beats Mitra on speed and leakage, so it is the default. The price is a large download on each new device: 41 MiB for 10,000 emails. Proton does this for [mail](https://proton.me/blog/engineering-message-content-search), and for file names in its [drive](https://github.com/ProtonMail/WebClients/tree/main/applications/drive/src/app/modules/search/internal). An index in one piece would download far less (2 MiB), but would be sent again on every change.
 
-All numbers come from one laptop on 2026-12-20 with client and server on the same machine, so network delay is **not** included.
+All numbers come from one laptop with client and server on the same machine, so network delay is **not** included. The first section was measured on 2026-12-22, the rest on 2026-12-20.
+
+## What the drive does
+Searching on the device, as the app does and the command line by default, against Mitra (`--on-server`) in the same run:
+
+| Emails | New device downloads | Ready in | Kept on the device | Search on the device, p50 / p95 | New device downloads for Mitra | Mitra search, p50 / p95 |
+|---|---|---|---|---|---|---|
+| 1,000 | 4.1 MiB | 0.2 s | 0.8 MiB | 0.1 / 0.3 ms | 0.5 MiB | 1.0 / 5.4 ms |
+| 10,000 | 41 MiB | 1.6 s | 7.3 MiB | 1.8 / 2.7 ms | 2.0 MiB | 4.0 / 33 ms |
+| 100,000 | 408 MiB | 17 s | 71 MiB | 20 / 28 ms | 8.6 MiB | 52 / 393 ms |
+
+A device that has the words already downloads only those of new files, 4 KiB for most emails. With nothing new it is ready in 2, 16 and 152 ms. Searches send nothing.
+
+At 10 Mbit/s the first download would take about 35 seconds for 10,000 emails and 6 minutes for 100,000. It goes on where it stopped if it is cut off. 82% of it is padding: every word list takes at least 4 KiB, so that the server can't tell how many words a file has.
+
+The search reads through all words. Mapping words to files would be faster, but this is quick enough and simpler.
 
 ## Four ways to search
-10,000 Enron emails (26 MiB, 81,076 different words), 300 searches.
+A comparison of designs. "Full text, on the device" here is not what the drive does, but one index for the whole space. 10,000 Enron emails (26 MiB, 81,076 different words), 300 searches.
 
-| | Names only | Full text, on the device | Naive server search | **Mitra** (the default) |
+| | Names only | Full text, on the device | Naive server search | **Mitra** (`--on-server`) |
 |---|---|---|---|---|
 | Finds words inside files | no (4% of the matches) | yes | yes | yes |
 | Server learns from the stored index | nothing more | index size | **which files share a word** (the attack lab reads 74% of entries) | index size |

@@ -93,16 +93,17 @@ def demo(db):
     took = time.perf_counter() - start
     expected = [n for n, words in keywords(DIR / "mail").items() if "pipeline" in words]
     check(len(names) == len(expected) > 0, f"{len(names)} emails found in {took * 1000:.0f} ms, starting the program included")
+    check(not attacks.MitraView(db).searches(), "it happened on this device: the server saw no search")
 
-    step(f"4. Attack: the server wants to know what was searched: {', '.join(SECRETS)}")
+    step("4. Attack: suppose the server does the searching, and wants to know the words")
     vocabulary = list(most_common(keywords(DIR / "mail")))
     results = []
-    for user, flags, view in (
-        ("naive", ["--naive-index"], attacks.NaiveView(db)),
-        ("alice", [], attacks.MitraView(db)),
+    for user, put, search, view in (
+        ("naive", ["--naive-index"], ["--naive-index"], attacks.NaiveView(db)),
+        ("alice", [], ["--on-server"], attacks.MitraView(db)),
     ):
         earlier = len(view.searches())
-        run(user, "search", *flags, *SECRETS)
+        run(user, "search", *search, *SECRETS)
         searches = view.searches()[earlier:]
 
         codes, mails = attacks.write_injection(vocabulary, "demo")
@@ -111,13 +112,13 @@ def demo(db):
         before = view.groups()
         for i, mail in enumerate(mails):
             (inbox / f"{i:02}.eml").write_bytes(mail)
-            run(user, "put", *flags, inbox / f"{i:02}.eml")
+            run(user, "put", *put, inbox / f"{i:02}.eml")
         sizes = [len(w) for w in keywords(inbox).values()]
         injected = attacks.find_injected(view, before, sizes)
         past = attacks.recover_by_injection(view, injected, codes, searches)
 
         earlier = len(view.searches())
-        run(user, "search", *flags, *SECRETS)
+        run(user, "search", *search, *SECRETS)
         repeated = attacks.recover_by_injection(view, injected, codes, view.searches()[earlier:])
         results.append((percent(past), percent(repeated)))
 

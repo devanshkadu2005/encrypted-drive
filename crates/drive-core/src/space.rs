@@ -54,6 +54,11 @@ impl Keystore {
         derive(&self.secret, b"encrypted-drive/v1/own-spaces")
     }
 
+    /// Encrypts what a device keeps on disk.
+    pub(crate) fn device_key(&self) -> Key {
+        derive(&self.secret, b"encrypted-drive/v1/device")
+    }
+
     /// The same name always gives the same ID, so an account can't have two spaces of one name.
     fn space_id(&self, name: &str) -> Id {
         let key = derive(&self.secret, b"encrypted-drive/v1/space-ids");

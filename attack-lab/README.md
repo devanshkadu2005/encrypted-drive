@@ -1,6 +1,6 @@
 # Attack lab
 
-Attacks both of the drive's search schemes, naive and Mitra, with the real client, the real server and real emails.
+Attacks both ways the server can do the searching, naive and Mitra, with the real client, the real server and real emails. The default, searching on the device, sends the server no search to attack.
 
 The victim uploads 5,000 sent Enron emails and searches 500 times. The server is honest but curious: it keeps its own data and a record of searches. An outside sender gets a few emails of their choice into the victim's inbox. Guesses are scored against the words the victim really typed.
 

@@ -22,7 +22,7 @@ use axum::{
 };
 use drive_core::{
     account::{self, Account},
-    client::{Change, Client},
+    client::{Change, Client, find},
     crypto::{CHUNK, naive_token, random},
     keywords,
     manifest::{ChunkRef, Commit, FileChange, Manifest, StoredCounters, Words},
@@ -368,6 +368,9 @@ fn measure(name: &str, mails: &[Mail], index: Index) -> Result<()> {
             costs.push((ms, (up + down) as f64 / 1024.0));
         }
         report("search", costs);
+        if index == Index::Mitra {
+            on_device(&server, &client, &dir, &queries, check)?;
+        }
         // Leaves the setup as it was, except for about 200 more index entries.
         let mut files = client.list()?;
         let path = dir.join("one-more.eml");
@@ -400,7 +403,41 @@ fn report(what: &str, costs: Vec<(f64, f64)>) {
     println!("{what}: p50 {a:.2} ms, p95 {b:.2} ms; traffic p50 {c:.1} KiB, p95 {d:.1} KiB");
 }
 
-/// The alternatives that search on the device: by name only, and with a full-text index that
+/// What the app does, and the command line by default.
+fn on_device(
+    server: &Server,
+    client: &Client,
+    dir: &Path,
+    queries: &[String],
+    check: impl Fn(&str, &[String]) -> Result<()>,
+) -> Result<()> {
+    let words = dir.join("words");
+    for device in ["new", "known"] {
+        let mut files = client.list()?;
+        let load = || client.load_words(&mut files, &words);
+        let ((), ms, up, down) = server.cost(load)?;
+        println!(
+            "on a {device} device: ready to search in {ms:.0} ms, {:.2} MiB",
+            mib(up + down)
+        );
+        let mut costs = Vec::new();
+        for word in queries {
+            let search = || find(&files, std::slice::from_ref(word));
+            let (found, ms, up, down) = server.cost(search)?;
+            check(word, &found[0])?;
+            costs.push((ms, (up + down) as f64 / 1024.0));
+        }
+        report("search on the device", costs);
+    }
+    let saved = fs::read_dir(&words)?.next().context("nothing saved")??;
+    println!(
+        "kept on the device: {:.2} MiB",
+        mib(saved.metadata()?.len())
+    );
+    Ok(fs::remove_dir_all(&words)?)
+}
+
+/// Alternatives that search on the device: by name only, and with a full-text index that
 /// is stored in the drive as an ordinary encrypted file.
 fn local_search(
     server: &Server,
