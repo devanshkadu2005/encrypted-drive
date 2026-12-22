@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use drive_core::{
     account::{self, Account},
-    client::{Change, Client, printable, walk},
+    client::{self, Change, Client, printable, walk},
     keywords,
     space::{MAIN, Space},
 };
@@ -70,10 +70,14 @@ enum Command {
         #[arg(required = true)]
         names: Vec<String>,
     },
-    /// Find files by word
+    /// Find files by word. This happens on your device, so the server doesn't see it
     Search {
-        /// Search files uploaded with --naive-index instead
+        /// Let the server search instead, with Mitra. It doesn't get the words, but can often
+        /// work them out (see docs/LEAKAGE.md). Saves a new device a large download.
         #[arg(long)]
+        on_server: bool,
+        /// Let the server search the files uploaded with --naive-index
+        #[arg(long, conflicts_with = "on_server")]
         naive_index: bool,
         #[arg(required = true)]
         words: Vec<String>,
@@ -128,6 +132,8 @@ fn main() -> Result<()> {
             // Delete the file even if the server can't be reached.
             let result = load(&args.key)?.logout();
             fs::remove_file(&args.key)?;
+            // Nobody can read them without the login, so failing to delete them does no harm.
+            let _ = fs::remove_dir_all(saved_words(&args.key));
             return result.context("logged out here, but the server still has the session");
         }
         Command::Keywords { paths } => {
@@ -221,13 +227,21 @@ fn main() -> Result<()> {
                 .with_context(|| format!("no file named {name}"))?;
             client.download(file, &out)?;
         }
-        Command::Search { naive_index, words } => {
-            let found = match naive_index {
-                true => words
+        Command::Search {
+            on_server,
+            naive_index,
+            words,
+        } => {
+            let found = if naive_index {
+                words
                     .iter()
                     .map(|w| client.naive_search(&files, w))
-                    .collect(),
-                false => client.search(&files, &words),
+                    .collect()
+            } else if on_server {
+                client.search(&files, &words)
+            } else {
+                client.load_words(&mut files, &saved_words(&args.key))?;
+                client::find(&files, &words)
             };
             for (word, names) in words.iter().zip(found?) {
                 println!("{word}: {} files", names.len());
@@ -337,6 +351,11 @@ fn save(path: &Path, account: &Account) -> Result<()> {
     fs::rename(&tmp, path)?;
     println!("logged in as {}", account.user);
     Ok(())
+}
+
+/// The folder for the word lists this device keeps, next to its login.
+fn saved_words(key: &Path) -> PathBuf {
+    key.with_extension("key-words")
 }
 
 fn load(path: &Path) -> Result<Account> {

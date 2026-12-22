@@ -23,8 +23,9 @@ File contents, file names, keywords and search queries. The server must never se
 ## Goals
 | Goal | Mechanism | Tested at |
 |---|---|---|
+| The server can't tell what is searched for | Searching on the device, which is the default | after M7 |
 | Contents and names are unreadable to the server | XChaCha20-Poly1305 per chunk, encrypted manifests | M1 |
-| A new file can't be linked to past searches (forward privacy) | Mitra | M3 |
+| A new file can't be linked to past `--on-server` searches (forward privacy) | Mitra | M3 |
 | Deleted entries aren't revealed by later searches beyond Type-II leakage | Mitra | M3 |
 | The server never sees the password | OPAQUE with Argon2 | M4 |
 | The server never sees the recovery code, or anything that opens the keys | 128 random bits; HKDF gives the server a proof and keeps the key on the device | after M7 |
@@ -32,7 +33,7 @@ File contents, file names, keywords and search queries. The server must never se
 | The server can't swap in a key of its own when a space is shared | Both people compare a short code; the owner keeps the key from then on | M5 |
 
 ## Not goals
-Forward privacy does **not** stop these, and the README must say so:
+For `--on-server` searches, forward privacy does **not** stop these, and the README must say so:
 - Non-adaptive file injection.
 - Adaptive injection once a query repeats.
 

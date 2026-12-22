@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use drive_core::{
     account::Account,
-    client::{Change, Client, Files, printable, walk},
+    client::{Change, Client, Files, find, printable, walk},
     crypto::random,
     keywords,
     space::{Member, Space},
@@ -19,6 +19,8 @@ use serde::Serialize;
 
 pub struct Drive {
     pub account: Account,
+    /// Where this computer keeps the words of all files, encrypted.
+    words: PathBuf,
     open: Option<Open>,
     /// Files picked in the dialog, by the name they will get.
     picked: BTreeMap<String, PathBuf>,
@@ -70,9 +72,10 @@ pub struct Picked {
 }
 
 impl Drive {
-    pub fn new(account: Account) -> Self {
+    pub fn new(account: Account, words: PathBuf) -> Self {
         Self {
             account,
+            words,
             open: None,
             picked: BTreeMap::new(),
             candidate: None,
@@ -113,14 +116,26 @@ impl Drive {
         self.open.as_mut().context("no space is open")
     }
 
+    /// Get ready to search the open space. Does nothing if it is ready already, except that
+    /// words of new uploads are saved.
+    pub fn prepare_search(&mut self) -> Result<()> {
+        let open = self.open.as_mut().context("no space is open")?;
+        open.client.load_words(&mut open.files, &self.words)
+    }
+
+    /// Asks the server nothing, unless [`Drive::prepare_search`] was skipped or failed.
     pub fn search(&mut self, text: &str) -> Result<Found> {
         let words = Vec::from_iter(keywords::of_text(text));
         ensure!(
             !words.is_empty(),
             "files can't be found by very short or very common words"
         );
-        let open = self.opened()?;
-        let mut found = open.client.search(&open.files, &words)?.into_iter();
+        let mut found = find(&self.opened()?.files, &words);
+        if found.is_err() {
+            self.prepare_search()?;
+            found = find(&self.opened()?.files, &words);
+        }
+        let mut found = found?.into_iter();
         let mut names = BTreeSet::from_iter(found.next().unwrap_or_default());
         for more in found {
             let more = BTreeSet::from_iter(more);
@@ -220,7 +235,7 @@ impl Open {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -257,7 +272,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         server.spawn(async { axum::serve(listener, app).await });
 
-        let mut alice = Drive::new(register(&url, "alice", PASSWORD).unwrap());
+        let mut alice = Drive::new(register(&url, "alice", PASSWORD).unwrap(), path("words"));
         assert!(alice.search("gas").is_err(), "nothing is open yet");
         assert!(alice.open(MAIN).unwrap().is_empty());
 
@@ -293,7 +308,19 @@ mod tests {
         let left = fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(left, 3, "server, trip and copy, but no partial download");
 
-        let mut bob = Drive::new(register(&url, "bob", PASSWORD).unwrap());
+        // The window gets ready to search when it opens a space. After that, searching works
+        // without the server.
+        let mut again = Drive::new(alice.account.clone(), path("words"));
+        again.open(MAIN).unwrap();
+        again.prepare_search().unwrap();
+        again.open.as_mut().unwrap().client = {
+            let mut nowhere = again.account.clone();
+            nowhere.server = "http://127.0.0.1:1".into();
+            Client::new(&nowhere, &again.account.space(MAIN).unwrap()).unwrap()
+        };
+        assert_eq!(again.search("gas").unwrap().names.len(), 2);
+
+        let mut bob = Drive::new(register(&url, "bob", PASSWORD).unwrap(), path("bobs"));
         assert!(alice.share().is_err(), "no code was shown");
         let code = alice.look_up("bob").unwrap();
         assert_eq!(code, bob.account.me().unwrap().code());
