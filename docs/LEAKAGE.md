@@ -9,7 +9,7 @@ Design-time list. Each row gets a measured number or a test when its milestone l
 | File structure | Which blobs make up a version, and version numbers |
 | Manifest size, rounded | Padded to a power of two (minimum 256 bytes). Grows with the number of chunks and the length of the name |
 | Number of keywords per file, rounded | Each file's word list is stored apart from its manifest, padded to a power of two (minimum 4 KiB) |
-| Index size | One entry per keyword per add or delete. It never shrinks, because v1 has no clean-up |
+| Index size | Only for files uploaded with `--index-on-server`. One entry per keyword per add or delete. It never shrinks, because v1 has no clean-up |
 | Accounts | User names, when each device logged in, and which data belongs to whom |
 | Reused file names | A name that is deleted and created again gets the same tag |
 | Sharing graph | Who owns each space, its members, when each joined or was revoked, number of epochs |
@@ -18,13 +18,15 @@ Design-time list. Each row gets a measured number or a test when its milestone l
 ## To the server: on upload, edit and delete
 | Leak | Detail |
 |---|---|
-| Keywords per upload | Number of index entries sent. Files uploaded together (up to 1,000) are mixed, so only a file uploaded alone shows its own count |
-| Keywords changed per edit or delete | Total number of changes. Adds and deletes look the same |
-| Vocabulary size, rounded | The counter table is padded to a power of two |
+| Keywords per upload (`--index-on-server`) | Number of index entries sent. Files uploaded together (up to 1,000) are mixed, so only a file uploaded alone shows its own count |
+| Keywords changed per edit or delete (same) | Total number of changes. Adds and deletes look the same |
+| Vocabulary size, rounded (same) | The counter table is padded to a power of two |
 | New blobs | Which blobs belong to which upload |
 | Changed chunk positions | An edit re-uploads only the changed chunks |
-| Whether an edit changed the words | The client asks for a file's old word list only if the words differ |
+| What goes into the bin and comes out | A deleted file or replaced version is stored again as a new entry, in the same step. The server can tell these apart from uploads, and sees which old chunks stay |
 | Timing | When each upload, download, edit and delete happens |
+
+Deleted files and replaced versions stay on the server, encrypted, until you empty the bin or use `rm --forever`. Until then, people you share the space with can still open them.
 
 ## To the server: when a device gets ready to search
 Searching happens on the device unless you ask for `--on-server`. The device fetches the encrypted word lists it doesn't have yet: the app when it opens a space and after uploads, the command line when it searches.
@@ -37,13 +39,15 @@ Searching happens on the device unless you ask for `--on-server`. The device fet
 
 It asks for all files, also those without words, so this doesn't show which files are searchable. Nothing depends on the words you search for. The attacks below need the server to see a search, so they have nothing to work on. A test and `make demo` check that the server saw none.
 
-The index for `--on-server` is still sent with every upload, so everything listed under "on upload, edit and delete" applies either way.
+The server gets no index of these files. Until December 2026 every upload sent one. Files from then keep theirs until they are changed or deleted, and the old entries are never cleaned up. Uploading a file again also stops it being found with `--on-server`, unless you add `--index-on-server`.
 
 ## On the device
 - The words of all files are kept on disk, encrypted with a key from the account's keystore. Someone with the disk but not the login learns the number of spaces, and roughly how many words each has.
 - Logging out deletes them. Until then they include spaces that were later revoked.
 
 ## To the server: on search with `--on-server`
+This only finds files uploaded with `--index-on-server`.
+
 | Leak | Detail |
 |---|---|
 | Entries per keyword | Number of addresses requested, and how many came from each upload and epoch |
@@ -102,4 +106,4 @@ What this means:
 ## Rule: a counter is never used twice
 Two index entries with the same word and counter would share an address, telling the server that two files contain the same word. The server sees entries even when it rejects an upload. So the client first claims counters on the server, and only then sends entries. Failed uploads leave gaps, which searches skip.
 
-**Known gap:** restoring the server from an old backup would roll the counters back, and the next upload would reuse them. A client that is running at that moment notices and stops; a newly started one can't. Don't restore a backup without re-indexing into a new space.
+**Known gap:** restoring the server from an old backup rolls the counters back, and the next upload may reuse them. A client that is running at that moment notices and stops. A newly started one notices only if the owner had changed who has access since the backup; it then starts a new key, which has its own counters. Otherwise, re-index into a new space after restoring a backup.

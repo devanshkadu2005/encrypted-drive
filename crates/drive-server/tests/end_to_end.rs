@@ -14,9 +14,10 @@ use std::{
 use axum::{extract::Request, http::StatusCode, middleware, response::IntoResponse};
 use drive_core::{
     account::{self, Account, Hello},
-    client::{Change, Client, Files, Summary, find},
+    client::{Change, Client, Files, Index, Source, Summary, find},
     crypto::{CHUNK, MAX_SEALED_CHUNK, SpaceKey, derive, random},
     keywords,
+    mail::Mailbox,
     manifest::{Commit, StoredCounters, StoredWords},
     space::{MAIN, Space},
 };
@@ -160,9 +161,10 @@ impl Setup {
         fs::write(&path, data)?;
         Ok(Change::Put {
             name: name.into(),
-            path,
+            from: Source::File(path),
             keywords: keywords::of_text(text),
-            naive,
+            index: if naive { Index::Naive } else { Index::Mitra },
+            keep_old: false,
         })
     }
 
@@ -227,6 +229,7 @@ fn uploaded(new_chunks: usize, reused_chunks: usize) -> Summary {
         changed_files: (new_chunks > 0) as usize,
         new_chunks,
         reused_chunks,
+        skipped: Vec::new(),
     }
 }
 
@@ -337,6 +340,41 @@ fn stale_client_cannot_overwrite_a_newer_version() {
     let result = stale.apply(&mut stale_files, [s.change("f", b"three", "", false)]);
     assert!(result.unwrap_err().to_string().contains("try again"));
     assert_eq!(s.get("f").unwrap(), b"two");
+}
+
+#[test]
+fn unreadable_files_are_skipped() {
+    let s = Setup::new();
+    s.put("gone", b"old contents");
+    let client = s.client();
+    let mut files = client.list().unwrap();
+    let missing = |name: &str, path: &str| Change::Put {
+        name: name.into(),
+        from: Source::File(s.path(path)),
+        keywords: BTreeSet::new(),
+        index: Index::Device,
+        keep_old: true,
+    };
+    let changes = [
+        s.change("a", b"1", "gas", false),
+        Ok(missing("gone", "no-such-file")),
+        Change::put("text".into(), s.path("no-such.txt")),
+        s.change("b", b"2", "oil", false),
+    ];
+    let done = client.apply(&mut files, changes).unwrap();
+    assert_eq!((done.changed_files, done.skipped.len()), (2, 2));
+    assert!(done.skipped[0].contains("no-such-file"));
+    assert!(done.skipped[1].contains("no-such.txt"));
+    for (name, data) in [("a", &b"1"[..]), ("gone", b"old contents"), ("b", b"2")] {
+        assert_eq!(s.get(name).unwrap(), data);
+    }
+
+    // Trouble with the server is not trouble with one file.
+    let mut nowhere = s.account.clone();
+    nowhere.server = "http://127.0.0.1:1".into();
+    let offline = Client::new(&nowhere, &s.space()).unwrap();
+    let change = s.change("c", b"3", "", false);
+    assert!(offline.apply(&mut files, [change]).is_err());
 }
 
 #[test]
@@ -721,6 +759,186 @@ fn a_client_keeps_its_counter_table_until_it_changes() {
     assert!(error.to_string().contains("older data"), "{error}");
 }
 
+/// What the app and the command line do unless told otherwise.
+#[test]
+fn the_server_gets_no_index_by_default() {
+    let s = Setup::new();
+    let client = s.client();
+    let mut files = client.list().unwrap();
+    let put = |text: &str| {
+        let path = s.path("f.txt");
+        fs::write(&path, text).unwrap();
+        Change::put("f".into(), path)
+    };
+    let stored = || {
+        let sql = "SELECT (SELECT count(*) FROM mitra_index) + (SELECT count(*) FROM counters)
+                   + (SELECT count(*) FROM naive_index) + (SELECT count(*) FROM seen_entries)";
+        s.db().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    client.apply(&mut files, [put("gas")]).unwrap();
+    client.apply(&mut files, [put("gas oil")]).unwrap();
+    let id = *files.bin.keys().next().unwrap();
+    let change = Change::Restore { id };
+    client.apply(&mut files, [Ok(change)]).unwrap();
+    let change = Change::Bin { name: "f".into() };
+    client.apply(&mut files, [Ok(change)]).unwrap();
+    client.apply(&mut files, [put("coal")]).unwrap();
+    assert_eq!(stored(), 0);
+    let (files, _) = loaded(&s, &client, &s.path("words")).unwrap();
+    assert_eq!(found(&files, "coal"), ["f"]);
+    assert!(s.search("coal").is_empty());
+
+    // A file that was in the server's index leaves it when it is uploaded without.
+    s.put_indexed("g", b"1", "wind");
+    assert_eq!(s.search("wind"), ["g"]);
+    let path = s.path("g.txt");
+    fs::write(&path, "wind").unwrap();
+    let mut files = client.list().unwrap();
+    let change = Change::put("g".into(), path);
+    client.apply(&mut files, [change]).unwrap();
+    assert!(s.search("wind").is_empty());
+    let (files, _) = loaded(&s, &client, &s.path("words")).unwrap();
+    assert_eq!(found(&files, "wind"), ["g"]);
+}
+
+#[test]
+fn a_mailbox_becomes_one_file_per_email() {
+    let s = Setup::new();
+    let client = s.client();
+    let mut files = client.list().unwrap();
+    let mail = |id: &str, from: &str, body: &str| {
+        format!(
+            "From 1@xxx Tue Mar 05 10:20:30 +0000 2024\nX-Gmail-Labels: Inbox\nMessage-ID: <{id}>\n\
+             From: {from} <x@example.com>\nDate: Tue, 5 Mar 2024 10:20:30 +0530\nSubject: Hi\n\n{body}\n\n"
+        )
+    };
+    let path = s.path("all.mbox");
+    let mut import = |text: String| {
+        fs::write(&path, text).unwrap();
+        let mut mailbox = Mailbox::open(&path, "Mail", &files).unwrap();
+        let done = client.apply(&mut files, &mut mailbox).unwrap();
+        assert!(done.skipped.is_empty());
+        assert_eq!(done.changed_files, mailbox.added);
+        (mailbox.added, mailbox.known)
+    };
+    let two = mail("a", "Asha", "the gas pipeline") + &mail("b", "Ravi", "oil");
+    assert_eq!(import(two.clone()), (2, 0));
+    // A later export: a label changed, one email is new, and one pretends to be another.
+    let later = two.replace("Inbox", "Work") + &mail("c", "Asha", "coal");
+    assert_eq!(import(later.clone()), (1, 2));
+    let fake = later + &mail("a", "Asha", "a different pipeline");
+    assert_eq!(import(fake.clone()), (1, 3));
+    assert_eq!(import(fake), (0, 4));
+    assert_eq!(import(String::new()), (0, 0));
+
+    let (files, _) = loaded(&s, &client, &s.path("words")).unwrap();
+    assert_eq!(found(&files, "pipeline").len(), 2);
+    let ravi = found(&files, "oil").remove(0);
+    assert!(
+        ravi.starts_with("Mail/2024/2024-03-05 Ravi - Hi ["),
+        "{ravi}"
+    );
+    client.download(&files[&ravi], &s.path("ravi")).unwrap();
+    let sent = fs::read_to_string(s.path("ravi")).unwrap();
+    assert_eq!(sent.split_once("\n\n").unwrap().1, "oil\n");
+    assert!(
+        sent.starts_with("X-Gmail-Labels: Inbox\n"),
+        "the first version stays"
+    );
+
+    fs::write(&path, "PK junk").unwrap();
+    assert!(Mailbox::open(&path, "Mail", &files).is_err());
+}
+
+/// The server keeps exactly the chunks that some file or something in the bin uses.
+fn check_blobs(s: &Setup, files: &Files) {
+    let used = files.values().chain(files.bin.values());
+    let used = used.flat_map(|f| f.manifest.chunks.iter().map(|c| c.blob.to_vec()));
+    let db = s.db();
+    let mut stored = db
+        .prepare("SELECT id FROM blobs WHERE committed = 1")
+        .unwrap();
+    let stored = stored.query_map([], |r| r.get::<_, Vec<u8>>(0)).unwrap();
+    let stored: rusqlite::Result<BTreeSet<_>> = stored.collect();
+    assert_eq!(BTreeSet::from_iter(used), stored.unwrap());
+}
+
+#[test]
+fn the_bin_keeps_deleted_files_and_old_versions() {
+    let s = Setup::new();
+    let client = s.client();
+    let mut files = client.list().unwrap();
+    // Both versions share their first chunk.
+    let one = [vec![1; CHUNK], b"one".to_vec()].concat();
+    let two = [vec![1; CHUNK], b"two".to_vec()].concat();
+    let put = |data: &[u8], text: &str| {
+        let mut change = s.change("f", data, text, false).unwrap();
+        if let Change::Put { keep_old, .. } = &mut change {
+            *keep_old = true;
+        }
+        Ok(change)
+    };
+    let done = client.apply(&mut files, [put(&one, "gas")]).unwrap();
+    assert_eq!((done.new_chunks, files.bin.len()), (2, 0));
+    let done = client.apply(&mut files, [put(&two, "oil")]).unwrap();
+    assert_eq!((done.new_chunks, done.reused_chunks), (1, 1));
+    client.apply(&mut files, [put(&two, "oil")]).unwrap(); // no change, so no new version
+    assert_eq!((files.len(), files.bin.len()), (1, 1));
+    assert_eq!((s.search("gas"), s.search("oil").len()), (vec![], 1));
+    check_blobs(&s, &files);
+
+    // The old version takes the place of the new one, which is kept in turn. Twice.
+    for (now, then, word, other) in [(&one, &two, "gas", "oil"), (&two, &one, "oil", "gas")] {
+        let id = *files.bin.keys().next().unwrap();
+        let mut files_elsewhere = s.client().list().unwrap();
+        let back = || [Ok(Change::Restore { id })];
+        client.apply(&mut files, back()).unwrap();
+        assert_eq!(s.get("f").unwrap(), *now);
+        assert_eq!((s.search(word).len(), s.search(other).len()), (1, 0));
+        assert_eq!((files.len(), files.bin.len()), (1, 1));
+        let out = s.path(&format!("old {word}"));
+        client
+            .download(files.bin.values().next().unwrap(), &out)
+            .unwrap();
+        assert_eq!(fs::read(out).unwrap(), *then);
+        assert!(client.apply(&mut files, back()).is_err(), "it is gone");
+        let stale = s.client().apply(&mut files_elsewhere, back());
+        assert!(stale.is_err(), "another device was faster");
+        check_blobs(&s, &files);
+    }
+
+    // Delete it, so that both versions are in the bin, and purge one. The shared chunk stays.
+    let gone = Change::Bin { name: "f".into() };
+    client.apply(&mut files, [Ok(gone)]).unwrap();
+    assert_eq!((files.len(), files.bin.len()), (0, 2));
+    assert!(!s.client().list().unwrap().contains_key("f") && s.search("oil").is_empty());
+    let mut files = s.client().list().unwrap(); // what another device sees
+    let bin = files.binned();
+    assert_eq!(bin.iter().filter(|b| b.1).count(), 1);
+    let (_, _, replaced) = bin.iter().find(|b| b.1).unwrap();
+    let (old, new) = (replaced.id, bin.iter().find(|b| !b.1).unwrap().2.id);
+    let purge = |id| Ok(Change::Purge { id });
+    client.apply(&mut files, [purge(old)]).unwrap();
+    check_blobs(&s, &files);
+    client
+        .apply(&mut files, [Ok(Change::Restore { id: new })])
+        .unwrap();
+    assert_eq!(s.get("f").unwrap(), two);
+    assert_eq!(s.search("oil"), ["f"]);
+
+    // Several versions at once, sharing chunks, in one batch.
+    client.apply(&mut files, [put(&one, "gas")]).unwrap();
+    let gone = Change::Bin { name: "f".into() };
+    client.apply(&mut files, [Ok(gone)]).unwrap();
+    let ids = Vec::from_iter(files.bin.keys().copied());
+    assert_eq!(ids.len(), 2);
+    client
+        .apply(&mut files, ids.into_iter().map(purge))
+        .unwrap();
+    assert!(files.is_empty() && files.bin.is_empty());
+    check_blobs(&s, &files);
+}
+
 /// Forward privacy: what a search reveals says nothing about files added later.
 #[test]
 fn new_entries_cannot_be_linked_to_earlier_searches() {
@@ -738,7 +956,7 @@ fn new_entries_cannot_be_linked_to_earlier_searches() {
 
 /// Crash at a random point of an upload, then look at the drive from a fresh client: the
 /// upload happened completely or not at all, search agrees, and every file downloads.
-fn crashing_history(seed: u64, steps: usize) {
+fn crashing_history(seed: u64, steps: usize) -> (usize, usize) {
     let s = Setup::new();
     let mut rng = Rng(seed);
     let mut plain: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
@@ -753,19 +971,33 @@ fn crashing_history(seed: u64, steps: usize) {
             let name = format!("file{}", rng.below(6));
             if plain.contains_key(&name) && rng.below(3) == 0 {
                 after.remove(&name);
-                changes.insert(name.clone(), Ok(Change::Remove { name }));
+                let change = match rng.below(2) {
+                    0 => Change::Remove { name: name.clone() },
+                    _ => Change::Bin { name: name.clone() },
+                };
+                changes.insert(name, Ok(change));
+            } else if let Some(old) = files.bin.values().find(|f| f.manifest.name == name)
+                && rng.below(2) == 0
+            {
+                let words = client.words(old).unwrap().mitra;
+                let words = WORDS.into_iter().filter(|w| words.iter().any(|o| o == w));
+                after.insert(name.clone(), words.collect());
+                changes.insert(name, Ok(Change::Restore { id: old.id }));
             } else {
                 let words: BTreeSet<_> = WORDS.into_iter().filter(|_| rng.below(3) == 0).collect();
                 let text = Vec::from_iter(words.iter().copied()).join(" ");
                 // The step keeps the content new, so every upload has something to commit.
                 let data = format!("{step} {text}");
-                let put = s.change(&name, data.as_bytes(), &text, false);
+                let mut put = s.change(&name, data.as_bytes(), &text, false);
+                if let Ok(Change::Put { keep_old, .. }) = &mut put {
+                    *keep_old = rng.below(2) == 0;
+                }
                 changes.insert(name.clone(), put);
                 after.insert(name, words);
             }
         }
         s.crash.answer_lost.store(rng.below(2) == 0, SeqCst);
-        s.crash.after_requests.store(rng.below(7) as i64, SeqCst);
+        s.crash.after_requests.store(rng.below(9) as i64, SeqCst);
         let crashed = client.apply(&mut files, changes.into_values()).is_err();
         s.crash.after_requests.store(-1, SeqCst);
 
@@ -775,7 +1007,9 @@ fn crashing_history(seed: u64, steps: usize) {
             .db()
             .query_row("SELECT count(*) FROM manifests", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(stored as usize, files.len(), "a file is stored twice");
+        let listed = files.len() + files.bin.len();
+        assert_eq!(stored as usize, listed, "a file is stored twice");
+        check_blobs(&s, &files);
         let now: BTreeMap<_, BTreeSet<_>> = files
             .iter()
             .map(|(name, f)| {
@@ -813,25 +1047,25 @@ fn crashing_history(seed: u64, steps: usize) {
             s.get(name).unwrap();
         }
     }
-    assert!(
-        lost > 0 && saved_unseen > 0,
-        "seed {seed} tested too little"
-    );
     let seen = s.seen("seen_entries");
     assert_eq!(
         BTreeSet::from_iter(&seen).len(),
         seen.len(),
         "address reused"
     );
+    (lost, saved_unseen)
 }
 
 #[test]
 fn a_crash_never_leaves_half_an_upload() {
-    std::thread::scope(|scope| {
-        for seed in 1..=6 {
-            scope.spawn(move || crashing_history(seed, 40));
-        }
+    let crashes = std::thread::scope(|scope| {
+        let start = |seed| scope.spawn(move || crashing_history(seed, 40));
+        let histories = Vec::from_iter((1..=6).map(start));
+        let crashes = histories.into_iter().map(|h| h.join().unwrap());
+        crashes.fold((0, 0), |sum, n| (sum.0 + n.0, sum.1 + n.1))
     });
+    println!("lost, saved but unanswered: {crashes:?}");
+    assert!(crashes.0 > 30 && crashes.1 > 10, "too few: {crashes:?}");
 }
 
 #[test]
@@ -1267,7 +1501,10 @@ fn sharing_one_space_leaves_the_others_private() {
     s.account.share(&trip, bob.me().unwrap()).unwrap();
     let writer = open(&s.account, "trip");
     writer
-        .apply(&mut Files::new(), [s.change("plan", b"2", "gas", false)])
+        .apply(
+            &mut Files::default(),
+            [s.change("plan", b"2", "gas", false)],
+        )
         .unwrap();
 
     let labels: Vec<_> = bob.spaces().unwrap().readable;
@@ -1529,6 +1766,71 @@ fn two_devices_changing_members_at_once_never_undo_each_other() {
     assert_eq!(s.space().members, Some(vec![]));
     s.put_indexed("a", b"1", "gas");
     assert_eq!(s.search("gas"), ["a"]);
+}
+
+#[test]
+fn a_restored_backup_lets_nobody_back_in() {
+    let mut s = Setup::new();
+    let phone = s.account.clone(); // remembers nothing
+    s.account.device = Some(s.path("device"));
+    let (bob, carol) = (s.user("bob"), s.user("carol"));
+    s.share("bob");
+    s.share("carol");
+    s.put("old", b"1");
+    let backup = s.path("backup.db");
+    let backup = backup.to_str().unwrap();
+    s.db().execute("VACUUM INTO ?1", [backup]).unwrap();
+    let restore = || {
+        let db = s.db();
+        db.execute("ATTACH ?1 AS backup", [backup]).unwrap();
+        let sql = "SELECT name FROM backup.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'";
+        let mut tables = db.prepare(sql).unwrap();
+        for table in tables.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+            let table = table.unwrap();
+            db.execute_batch(&format!(
+                "DELETE FROM {table}; INSERT INTO {table} SELECT * FROM backup.{table};"
+            ))
+            .unwrap();
+        }
+    };
+    let get = |user: &Account, name: &str| {
+        let client = Client::new(user, &user.space("owner/main")?)?;
+        let file = client.list()?.remove(name);
+        anyhow::ensure!(file.is_some());
+        anyhow::Ok(())
+    };
+
+    s.revoke("bob");
+    assert!(get(&bob, "old").is_err());
+    restore();
+    assert!(get(&bob, "old").is_ok(), "the server let bob in again");
+
+    // The first use says so, and by then bob is out and there is a new key.
+    let error = s.account.space(MAIN).err().unwrap().to_string();
+    assert!(error.contains("older data"), "{error}");
+    assert!(get(&bob, "old").is_err());
+    let space = s.space();
+    let names = Vec::from_iter(space.members.iter().flatten().map(|m| m.user.as_str()));
+    assert_eq!((names, space.epoch()), (vec!["carol"], 2));
+    s.put("new", b"2");
+    assert!(get(&bob, "new").is_err());
+    assert!(get(&carol, "new").is_ok() && get(&carol, "old").is_ok());
+
+    // Nothing is repaired twice, neither here nor on a device that knew the lost state.
+    assert!(s.account.spaces().unwrap().rolled_back.is_empty());
+    assert_eq!(s.space().epoch(), 2);
+
+    // Another device makes changes after a restore, up to the version this one knows already.
+    restore();
+    phone.revoke(&phone.space(MAIN).unwrap(), "carol").unwrap();
+    let carol = phone.look_up("carol").unwrap();
+    phone.share(&phone.space(MAIN).unwrap(), carol).unwrap();
+    assert_eq!(s.account.spaces().unwrap().rolled_back, [MAIN]);
+    assert!(get(&bob, "old").is_err());
+
+    // A damaged file on this device doesn't lock anyone out.
+    fs::write(s.path("device/spaces"), "rubbish").unwrap();
+    assert!(s.account.spaces().unwrap().rolled_back.is_empty());
 }
 
 #[test]

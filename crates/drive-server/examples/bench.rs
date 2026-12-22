@@ -22,7 +22,7 @@ use axum::{
 };
 use drive_core::{
     account::{self, Account},
-    client::{Change, Client, find},
+    client::{self, Change, Client, Files, find},
     crypto::{CHUNK, naive_token, random},
     keywords,
     manifest::{ChunkRef, Commit, FileChange, Manifest, StoredCounters, Words},
@@ -201,12 +201,13 @@ fn upload_files(owner: &Account, dir: &Path, mails: &[Mail]) -> Result<()> {
             fs::write(&path, &mail.raw)?;
             Ok(Change::Put {
                 name: mail.name.clone(),
-                path: path.clone(),
+                from: client::Source::File(path.clone()),
                 keywords: BTreeSet::new(),
-                naive: false,
+                index: client::Index::Device,
+                keep_old: false,
             })
         });
-        client.apply(&mut HashMap::new(), changes)?;
+        client.apply(&mut Files::default(), changes)?;
         anyhow::Ok(fs::remove_file(&path)?)
     };
     std::thread::scope(|scope| {
@@ -260,6 +261,7 @@ fn upload_index(owner: &Account, mails: &[Mail], index: Index) -> Result<()> {
                     })
                     .collect(),
                 words: words.hash()?,
+                binned: None,
             };
             commit.files.push(FileChange {
                 file,
@@ -377,9 +379,13 @@ fn measure(name: &str, mails: &[Mail], index: Index) -> Result<()> {
         fs::write(&path, &mails[0].raw)?;
         let put = Change::Put {
             name: "one more.eml".into(),
-            path: path.clone(),
+            from: client::Source::File(path.clone()),
             keywords: mails[0].words(),
-            naive: index == Index::Naive,
+            index: match index {
+                Index::Naive => client::Index::Naive,
+                _ => client::Index::Mitra,
+            },
+            keep_old: false,
         };
         let (_, ms, up, down) = server.cost(|| client.apply(&mut files, [Ok(put)]))?;
         fs::remove_file(&path)?;
@@ -484,9 +490,10 @@ fn local_search(
             fs::write(&path, full_text_index(mails)?)?;
             let put = Change::Put {
                 name: "index".into(),
-                path: path.clone(),
+                from: client::Source::File(path.clone()),
                 keywords: BTreeSet::new(),
-                naive: false,
+                index: client::Index::Device,
+                keep_old: false,
             };
             sent = server.cost(|| store.apply(&mut stored, [Ok(put)]))?.2;
         }
@@ -574,13 +581,14 @@ fn big_file() -> Result<()> {
     let mut data = vec![0; 512 * 1024 * 1024];
     blake3::Hasher::new().finalize_xof().fill(&mut data);
     fs::write(&path, &data)?;
-    let mut files = HashMap::new();
+    let mut files = Files::default();
     for run in 1..=3 {
         let put = Change::Put {
             name: format!("run {run}"),
-            path: path.clone(),
+            from: client::Source::File(path.clone()),
             keywords: BTreeSet::new(),
-            naive: false,
+            index: client::Index::Device,
+            keep_old: false,
         };
         let (_, up, ..) = server.cost(|| client.apply(&mut files, [Ok(put)]))?;
         let file = &files[&format!("run {run}")];

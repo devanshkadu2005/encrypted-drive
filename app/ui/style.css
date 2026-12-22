@@ -12,7 +12,7 @@
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-body { margin: 0; height: 100vh; background: var(--back); color: var(--text); font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+body { margin: 0; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); height: 100vh; background: var(--back); color: var(--text); font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
 h1, h2 { margin: 0; line-height: 1.25; font-weight: 600; }
 h1 { font-size: 20px; }
 h2 { font-size: 15px; }
@@ -36,6 +36,8 @@ button:disabled { opacity: .5; cursor: default; }
 
 #progress { position: fixed; inset: auto 16px 16px auto; z-index: 1; padding: 8px 14px; border-radius: 6px; background: var(--text); color: var(--back); }
 
+#drop { position: fixed; inset: 10px; z-index: 1; display: grid; place-items: center; border: 2px dashed var(--accent); border-radius: 10px; background: color-mix(in srgb, var(--back) 88%, transparent); font-size: 18px; font-weight: 600; pointer-events: none; }
+
 #login { height: 100%; display: grid; place-items: center; padding: 16px; overflow: auto; }
 #login form { display: grid; gap: 14px; width: min(360px, 100%); }
 
@@ -52,9 +54,14 @@ nav h2 { padding: 0 10px; }
 header { display: flex; gap: 8px; align-items: center; }
 header h1 { margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #search-form { display: flex; gap: 8px; }
-#message { padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); }
+#message { padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); white-space: pre-line; overflow-wrap: anywhere; }
 #message.error { border-color: var(--danger); }
 #summary { color: var(--dim); }
+#path { display: flex; flex-wrap: wrap; margin: 0 0 -8px; padding: 0; list-style: none; }
+#path button { padding: 2px 6px; overflow-wrap: anywhere; white-space: normal; text-align: left; }
+#path li { display: flex; align-items: center; }
+#path li + li::before { content: "/"; color: var(--dim); }
+#path [aria-current] { color: var(--text); font-weight: 600; }
 #scroll { flex: 1; overflow: auto; margin-bottom: 16px; }
 table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 th { position: sticky; top: 0; background: var(--back); color: var(--dim); font-weight: 400; text-align: left; }
@@ -63,6 +70,9 @@ th:nth-child(2), td:nth-child(2) { width: 100px; text-align: right; font-variant
 th:nth-child(3), td:nth-child(3) { width: 190px; text-align: right; }
 td:first-child { overflow-wrap: anywhere; user-select: text; }
 td button { padding: 3px 9px; margin-left: 4px; }
+td .folder { margin: 0; padding: 3px 0; border: 0; background: none; font-weight: 600; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+td .folder::after { content: " /"; color: var(--dim); }
+td .folder:hover { color: var(--accent); }
 #more { margin: 10px 0; }
 
 dialog { width: min(460px, calc(100vw - 40px)); padding: 22px; border: 1px solid var(--line); border-radius: 10px; background: var(--back); color: var(--text); }
@@ -72,6 +82,33 @@ dialog[open], dialog form, #compare { display: grid; gap: 12px; }
 summary { cursor: pointer; }
 details form { margin-top: 12px; }
 dialog > button, dialog form > button, #compare > button { justify-self: start; }
+#bin-dialog { width: min(620px, calc(100vw - 40px)); }
+#binned { max-height: 50vh; overflow: auto; }
+#binned li { display: flex; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line); }
+#binned span { margin-right: auto; overflow-wrap: anywhere; }
+#binned small { display: block; color: var(--dim); }
 #members li { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; }
 #details { max-height: 180px; overflow: auto; color: var(--dim); overflow-wrap: anywhere; }
 .row { display: flex; gap: 8px; }
+
+/* A phone: the spaces go on top, and a file's buttons under its name. */
+@media (max-width: 640px) {
+  #app { grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
+  nav { flex-direction: row; align-items: center; padding: 8px 12px; border: 0; border-bottom: 1px solid var(--line); }
+  nav h2, #spaces small, thead { display: none; }
+  nav button { flex: none; }
+  #spaces { display: flex; }
+  #account { margin: 0 0 0 auto; }
+  #app > main { padding: 12px 12px 0; }
+  header { flex-wrap: wrap; }
+  header h1 { flex-basis: 100%; }
+  tr { display: flex; flex-wrap: wrap; align-items: center; border-bottom: 1px solid var(--line); }
+  td { border: 0; }
+  td:first-child { flex-basis: 100%; padding-bottom: 0; }
+  td:nth-child(2) { width: auto; text-align: left; color: var(--dim); }
+  td:nth-child(3) { flex: 1; width: auto; }
+  input { font-size: 16px; } /* smaller ones make phones zoom in */
+}
+@media (pointer: coarse) {
+  button, td button, #path button { min-height: 44px; }
+}

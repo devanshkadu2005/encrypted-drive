@@ -59,7 +59,8 @@ class Experiment:
         self.view, self.victim, self.aux = view, victim, aux
         self.dir = RUN / view.name
         self.dir.mkdir(parents=True)
-        self.flags = ["--naive-index"] if view.name == "naive" else []
+        self.flags = ["--naive-index" if view.name == "naive" else "--index-on-server"]
+        self.where = "--naive-index" if view.name == "naive" else "--on-server"
         self.port = port
 
     def cli(self, *args, **kwargs):
@@ -86,7 +87,7 @@ class Experiment:
             list(pool.map(self.put, sorted((DATA / "victim").iterdir())))
         common = most_common(self.victim)
         words = random.Random("searches").choices(list(common), weights=common.values(), k=SEARCHES)
-        self.cli("search", *(self.flags or ["--on-server"]), *words)
+        self.cli("search", self.where, *words)
         db = sqlite3.connect(self.dir / "server" / "drive.db")
         view = self.view(db)
         first = view.searches()
@@ -122,7 +123,7 @@ class Experiment:
             out[name]["share of index decoded with no search"] = round(decoded, 3)
 
         # Victim: the same searches again.
-        self.cli("search", *(self.flags or ["--on-server"]), *words)
+        self.cli("search", self.where, *words)
         again = view.searches()[len(first) :]
         for name in planted:
             out[name]["planted before the search, or search repeated"] = score(

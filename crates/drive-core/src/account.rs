@@ -8,6 +8,8 @@
 //! recovery code --HKDF--> a key that encrypts a second copy of the keystore, and a proof that
 //! the server asks for before handing that copy out. The code is random, so it can't be guessed.
 
+use std::path::PathBuf;
+
 use anyhow::{Context, Result, anyhow, ensure};
 use argon2::{Algorithm, Argon2, Params, Version};
 use opaque_ke::{
@@ -126,6 +128,10 @@ pub struct Account {
     pub user: String,
     pub token: Key,
     pub keystore: Keystore,
+    /// The folder for what this device remembers. With it, the device notices when the server
+    /// goes back to older data, and keeps out people whose access had ended.
+    #[serde(skip)]
+    pub device: Option<PathBuf>,
 }
 
 /// Create an account with fresh keys, and log in.
@@ -170,6 +176,7 @@ pub fn login(server: &str, user: &str, password: &str) -> Result<Account> {
         user: user.into(),
         token: session_token(&finish.session_key),
         keystore: postcard::from_bytes(&keystore)?,
+        device: None,
     };
     // Does nothing except at the first login, or the next one if that was cut off.
     account.create_space(MAIN)?;

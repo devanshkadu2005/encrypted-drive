@@ -79,13 +79,15 @@ def demo(db):
     run("alice", "put", "mail")
     print(f"      encrypted, indexed and uploaded in {time.perf_counter() - start:.1f} s")
     run("naive", "put", "--naive-index", "mail")
-    print("      and once more for a second user, with the weak search most people would build")
+    run("mitra", "put", "--index-on-server", "mail")
+    print("      and for two other users, who let the server search: with the weak index most people")
+    print("      would build, and with Mitra")
 
     step("2. Look at everything the server stored")
     check(found_in(DIR / "mail", WORDS) == WORDS, "the words are readable in the emails")
     check(not found_in(DIR / "server", WORDS), "none of them is readable in the server's files")
     address, value = db.execute("SELECT address, value FROM mitra_index LIMIT 1").fetchone()
-    print(f"      one index entry: {address.hex()} -> {value.hex()}")
+    print(f"      one entry of the Mitra index: {address.hex()} -> {value.hex()}")
 
     step('3. Search for "pipeline"')
     start = time.perf_counter()
@@ -100,7 +102,7 @@ def demo(db):
     results = []
     for user, put, search, view in (
         ("naive", ["--naive-index"], ["--naive-index"], attacks.NaiveView(db)),
-        ("alice", [], ["--on-server"], attacks.MitraView(db)),
+        ("mitra", ["--index-on-server"], ["--on-server"], attacks.MitraView(db)),
     ):
         earlier = len(view.searches())
         run(user, "search", *search, *SECRETS)
@@ -157,7 +159,7 @@ def main():
     server = subprocess.Popen([*command, "--curious", "--allow-signup"], stdout=subprocess.DEVNULL)
     try:
         time.sleep(1)
-        for user in ("alice", "naive", "bob"):
+        for user in ("alice", "naive", "mitra", "bob"):
             run(user, "register", user, "--server", f"http://127.0.0.1:{PORT}", stdin="only for this demo\n")
         demo(sqlite3.connect(DIR / "server" / "drive.db"))
     finally:
