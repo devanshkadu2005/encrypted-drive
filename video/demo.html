@@ -67,10 +67,11 @@ canvas { position:absolute; left:0; top:0; }
 #controls input { flex:1; }
 </style>
 <div id="stage"></div>
-<div id="controls"><button id="play">Play</button><input id="time" type="range" min="0" max="89" step="0.01" value="0" aria-label="Time"></div>
+<div id="controls"><button id="play">Play</button><input id="time" type="range" min="0" max="97" step="0.01" value="0" aria-label="Time"></div>
 <script>
 /* Screens are redrawn. Every result shown comes from a real run:
-   attack-lab/demo.py (1,000 made-up emails) and attack-lab/results.json (5,000 real ones).
+   attack-lab/demo.py (1,000 made-up emails), attack-lab/results.json (5,000 real ones),
+   BENCHMARKS.md (10,000 real ones) and, for what bob sees, a trial of the app with two users.
 
    time   what happens                                             sound
    0.0    "Introducing", then the name on the green bands          soft chords
@@ -78,18 +79,19 @@ canvas { position:absolute; left:0; top:0; }
    9.0    app: type pipeline, click Search, 152 results            keys, click, ticks
    17.6   This is what [the server] stores.                        whoosh
    21.4   index entries, then 178 words looked for, 0 found        ticks
-   31.0   Now let's [break it].                                    whoosh
+   31.0   Why not let [the server] do the searching?               whoosh
    34.6   five hidden searches                                     ticks
    38.4   an outsider sends 8 emails with chosen words             soft whooshes
    42.6   weak search: 5 of 5 worked out. Mitra: 0 of 5            low ticks
    49.4   the same searches again: Mitra 5 of 5                    low ticks
    55.6   the same attack on 5,000 real emails                     ticks
-   64.4   Share a space. [Take it back].                           whoosh
-   68.2   dialogs: Stop sharing, confirm; bob is refused           clicks
-   78.4   For one person's files, [searching on your own device] is better.
-   84.0   name, what this is, how the numbers were made            chime           */
+   64.4   So this drive searches [on your own device].             whoosh
+   68.6   what that hides, and what it costs                       ticks
+   77.4   Share a space. [Take it back].                           whoosh
+   81.2   dialogs: Stop sharing, confirm; bob loses the space      clicks
+   92.0   name, what this is, how the numbers were made            chime           */
 const DATA = {"all": [["mail/0000.eml", 264], ["mail/0001.eml", 267], ["mail/0002.eml", 259], ["mail/0003.eml", 266], ["mail/0004.eml", 258], ["mail/0005.eml", 264], ["mail/0006.eml", 261], ["mail/0007.eml", 254], ["mail/0008.eml", 258]], "hits": [["mail/0006.eml", 261], ["mail/0015.eml", 260], ["mail/0047.eml", 259], ["mail/0053.eml", 262], ["mail/0055.eml", 271], ["mail/0057.eml", 259], ["mail/0062.eml", 258], ["mail/0069.eml", 261], ["mail/0079.eml", 265]], "count": 152, "entries": [["04d5ee96b1cef67cee9824503bac2a79a38fdfa7508bef5a…", "ac26569ef487d8cc035e125e19efae9492"], ["04d7343c08b8cb7fef884cf567a8f91881534404cc4260c7…", "d4dac078f0073547807ea5d0036a4fe77f"], ["04d7d1520480c5d35c8dd6eadc5a8eed241785ce8d1576f1…", "a56638525595aa448646e9c5de9623d15c"], ["04d8b925e6cf60016d3790a236b56867b7863e5330b051a2…", "b46343dc152331b7e237a2ce9e21326a5f"], ["04db96e8ff6c1abff8788c1ce34f3b3865e1b58f5f7c2caa…", "2eadd13166d878d5a3e05a3ebf0bb524f1"], ["04dc27194c53e6ccca1b6c7e853309e6ecee6990483511e5…", "49398748b7cbcc82e96e2ad2ec95975113"], ["04deaeb0b55d158c33d03d633a2e6ba236a6003ca86a4579…", "92831949c416846deb55d0a2bb7d0af737"], ["04e08a3b2d00849a6eba87cf203a712d260ba75e4bfd56ae…", "06dc6d53c90f033a24a6b13e918dddbd7d"], ["04e225bb2b7f636999e942b0810e09a0cb551de91edda3ee…", "31290385806b0a20c4a6118d471ebf556a"], ["04e600fcfe8cb9fca7888918ce5749c4b43dc1d50497b806…", "4d9ee0e7e46b2f500da8d61385b2ad2341"], ["04e6e9b6ed3a69333e234033051714ac2e8842cfcaf9aed5…", "7ceb9ff8be7f4ec5df792781aba19a6c76"], ["04e97ce5f98c7fc8bd9d73c2d629ea1fa1b2a4a4523163bc…", "ffc4b1ff1e024db18ed26e0b5a9032db08"], ["04ea39e86f3144fadf8560e0a701ba2655eeb5c7aa9dfd92…", "1b6314a16976766306120df06ae173986a"]]};
-const VIDEO = window.VIDEO = { w: 1920, h: 1080, duration: 89 };
+const VIDEO = window.VIDEO = { w: 1920, h: 1080, duration: 97 };
 const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
 const ease = x => (x = clamp(x), x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
 const lerp = (a, b, k) => a + (b - a) * k;
@@ -149,7 +151,7 @@ title(4.6, 9.2, "Search your files. The server ", "can't read them.");
     `<div class="main"><div class="head"><h1>main</h1><span class="btn">Share</span><span class="btn">Add folder</span><span class="btn primary">Add files</span></div>
      <div class="find"><div class="input focus"><span class="typed"></span><span class="caret"></span><span class="hint" style="color:var(--dim)">Search inside your text files and emails</span></div><span class="btn go">Search</span></div>
      <div class="sum"></div><div class="before">${table(DATA.all.map(f => fileRow(f)).join(""))}</div><div class="after" style="position:absolute;left:20px;right:20px;top:153px">${table(DATA.hits.map(f => fileRow(f)).join(""))}</div></div>`) +
-    `<div class="caption" style="top:850px;font-size:25px">1,000 made-up emails, searched in about 40 ms on one laptop</div>`, t => {
+    `<div class="caption" style="top:850px;font-size:25px">1,000 made-up emails, searched on this computer. The server saw no search.</div>`, t => {
     const n = Math.floor(clamp((t - 1.3) / .11, 0, word.length)), found = t >= 3.65;
     s.$(".typed").textContent = word.slice(0, n); s.$(".hint").style.display = n ? "none" : "";
     s.$(".caret").style.opacity = t > 3.3 ? 0 : (n && n < word.length) || t % 1 < .5 ? 1 : 0;
@@ -165,7 +167,7 @@ title(4.6, 9.2, "Search your files. The server ", "can't read them.");
 title(17.6, 21.6, "This is what ", "the server", " stores.");
 
 // ---- the server's database
-{ const s = scene(21.4, 31.2, `<div class="db"><div class="bar">Search index on the server<small>address, value</small></div><div style="position:relative">
+{ const s = scene(21.4, 31.2, `<div class="db"><div class="bar">Search index on the server<small>only used if you let the server search</small></div><div style="position:relative">
       ${DATA.entries.map(([a, v]) => `<div class="entry"><span>${a}</span><span style="color:var(--dim)">${v}</span></div>`).join("")}<div class="scan"></div></div></div>
     <div class="caption" style="top:930px"></div>`, t => {
     s.$$(".entry").forEach((r, i) => { r.style.opacity = ease(seg(t, .2 + i * .09, .6 + i * .09)); });
@@ -176,14 +178,14 @@ title(17.6, 21.6, "This is what ", "the server", " stores.");
     look(s, kf([[0, 800], [3.4, 960]])(t), kf([[0, 420], [3.4, 560]])(t), kf([[0, 1.55], [3.4, 1.05]])(t));
   }); }
 
-title(31, 34.8, "Now let's ", "break it.");
+title(31, 34.8, "Why not let ", "the server", " do the searching?");
 
 // ---- the attack, as attack-lab/demo.py runs it
 { const words = ["pipeline", "merger", "lawsuit", "salary", "resign"];
   const col = (id, x, name, note) => `<div class="col ${id}" style="left:${x}px"><h2>${name}<small>${note}</small></h2><div style="height:18px"></div>${words.map((_, i) => `<div class="secret"><i>Search ${i + 1}</i><b></b></div>`).join("")}<div class="tally"></div></div>`;
   const mail = '<svg class="mail" viewBox="0 0 84 58"><rect x="1.5" y="1.5" width="81" height="55" rx="6" fill="#fff" stroke="#a4261d" stroke-width="3"/><path d="M4 6 42 34 80 6" fill="none" stroke="#a4261d" stroke-width="3"/></svg>';
-  const s = scene(34.6, 55.8, `<div class="status"></div>${col("weak", 230, "Weak search", "One fixed code per word")}${col("mitra", 990, "Mitra", "What this drive uses")}${mail.repeat(8)}`, t => {
-    const steps = [[0, "Five secret searches"], [3.8, "Then an outsider sends 8 emails with chosen words"], [8, "Can the server now work out those searches?"], [14.8, "The same searches, made again"]];
+  const s = scene(34.6, 55.8, `<div class="status"></div>${col("weak", 230, "Weak search", "One fixed code per word")}${col("mitra", 990, "Mitra", "A new code for every entry")}${mail.repeat(8)}`, t => {
+    const steps = [[0, "Five secret searches, done by the server"], [3.8, "Then an outsider sends 8 emails with chosen words"], [8, "Can the server now work out those searches?"], [14.8, "The same searches, made again"]];
     const i = steps.findLastIndex(x => t >= x[0]), st = s.$(".status");
     st.textContent = steps[i][1]; st.style.opacity = ease(seg(t, steps[i][0], steps[i][0] + .4));
     const reveal = (name, from) => {
@@ -208,10 +210,22 @@ title(31, 34.8, "Now let's ", "break it.");
     look(s, 960, 540, 1 + t * .004);
   }); }
 
-title(64.4, 68.4, "Share a space. ", "Take it back.");
+title(64.4, 68.8, "So this drive searches ", "on your own device.");
+
+// ---- what searching on the device hides and costs
+{ const line = (top, text, value, colour = "var(--text)") => `<div class="big r" style="top:${top}px;height:150px;grid-template-columns:900px 600px"><span>${text}</span><b style="font-size:80px;color:${colour}">${value}</b></div>`;
+  const s = scene(68.6, 77.6, `<div class="status" style="top:130px">Searching 10,000 real emails on the device</div>
+    ${line(260, "Searches the server sees", "None", "var(--accent)")}${line(410, "A typical search", "2 ms")}${line(560, "First download on each new device", "41 MiB")}
+    <div class="caption" style="top:790px;font-size:36px">After that, only the words of new and changed files.</div>`, t => {
+    s.$$(".r").forEach((r, i) => { r.style.opacity = ease(seg(t, .6 + i * 1.1, 1.1 + i * 1.1)); });
+    s.$(".caption").style.opacity = ease(seg(t, 4.2, 4.7));
+    look(s, 960, 540, 1 + t * .004);
+  }); }
+
+title(77.4, 81.4, "Share a space. ", "Take it back.");
 
 // ---- revoke, then what bob sees
-{ const alice = scene(68.2, 74.6, app("b", 460, 260,
+{ const alice = scene(81.2, 87.6, app("b", 460, 260,
     nav('<div class="space">main<small class="who">shared with bob</small></div>', "alice") +
     `<div class="main"><div class="head"><h1>main</h1><span class="btn">Share</span><span class="btn">Add folder</span><span class="btn primary">Add files</span></div><div class="find"><div class="input" style="color:var(--dim)">Search inside your text files and emails</div><span class="btn">Search</span></div><div class="sum">1000 files</div>${table(DATA.all.map(f => fileRow(f)).join(""))}</div>`,
     `<div class="shade"></div><div class="dialog people"><h2>Who can read this space</h2><div class="member"><span class="name">bob</span><span class="btn danger stop">Stop sharing</span></div><span style="color:var(--dim)">Share with</span><div class="input" style="width:100%;color:var(--dim)">User name</div><span class="btn">Find</span><span class="btn">Close</span></div>
@@ -222,15 +236,19 @@ title(64.4, 68.4, "Share a space. ", "Take it back.");
     look(alice, 960, kf([[0, 500], [1.5, 480]])(t), kf([[0, 1.75], [1.5, 2.1]])(t));
   });
   alice.pointer = { at: t => alice.$(t < 2.7 ? ".stop" : ".yes"), path: [[.5, 260, 200], [1.8, 0, 0], [2.7, 0, 0]], from: [2.7, 3.8], click: 2.2, click2: 4.3, end: 5.6 };
-  const bob = scene(74.4, 78.6, app("c", 460, 260,
-    nav('<div class="space">alice/main<small>read-only</small></div><div class="space off">main<small>only you</small></div>', "bob") +
-    `<div class="main"><div class="head"><h1>alice/main</h1></div><div class="find"><div class="input">pipeline</div><span class="btn">Search</span></div><div class="error">the server has nothing by that name</div></div>`), t => {
-    bob.$(".error").style.opacity = ease(seg(t, .9, 1.2));
-    look(bob, kf([[0, 960], [2, 1000]])(t), kf([[0, 480], [2, 440]])(t), kf([[0, 1.6], [2, 1.9]])(t));
-  }); }
+  const bob = scene(87.4, 92.4, app("c", 460, 260,
+    nav('<div class="space theirs">alice/main<small>read-only</small></div><div class="space own off">main<small>only you</small></div>', "bob") +
+    `<div class="main"><div class="head" style="height:36px"><h1></h1><span class="btn mine">Share</span><span class="btn mine">Add folder</span><span class="btn primary mine">Add files</span></div><div class="find"><div class="input" style="color:var(--dim)">Search inside your text files and emails</div><span class="btn">Search</span></div><div class="sum"></div><div class="list">${table("")}${(DATA.all.map(f => fileRow(f, false)).join(""))}</div></div>`) +
+    `<div class="caption" style="top:850px;font-size:25px">Bob loses the space, but may still have copies of what was in it.</div>`, t => {
+    const gone = t >= 2;
+    bob.$(".theirs").style.display = gone ? "none" : ""; bob.$(".own").className = "space own" + (gone ? "" : " off");
+    bob.$("h1").textContent = gone ? "main" : "alice/main"; bob.$(".sum").textContent = gone ? "No files here yet." : "1000 files"; bob.$$(".list .row:not(.top)").forEach(x => show(x, gone ? 0 : 1)); bob.$$(".mine").forEach(x => x.style.display = gone ? "" : "none");
+    bob.$(".caption").style.opacity = ease(seg(t, 2.3, 2.7));
+    look(bob, kf([[0, 880], [2, 960]])(t), kf([[0, 500], [2, 570]])(t), kf([[0, 1.8], [2, 1.5]])(t));
+  });
+  bob.pointer = { at: t => bob.$(t < 2 ? ".theirs" : ".own"), path: [[.4, 260, 180], [1.5, 0, 0]], click: 1.8, end: 2.9 }; }
 
-title(78.4, 84.2, "For one person's files, ", "searching on your own device", " is still better.");
-brand(84, 89.4, `<div class="under a" style="top:620px">An unaudited student project</div><div class="under b" style="top:960px;font-size:28px">Screens redrawn. Results are from real runs.</div>`,
+brand(92, 97.4, `<div class="under a" style="top:620px">An unaudited student project</div><div class="under b" style="top:960px;font-size:28px">Screens redrawn. Results are from real runs.</div>`,
   (s, t) => { s.$(".a").style.opacity = ease(seg(t, .6, 1.1)); s.$(".b").style.opacity = ease(seg(t, 1.1, 1.6)); });
 
 // ---- cursor, drawn over everything at frame size
@@ -270,22 +288,22 @@ window.buildAudio = async ctx => {
     b.frequency.setValueAtTime(f0, t); b.frequency.exponentialRampToValueAtTime(f1, t + len); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + len * .35); g.gain.exponentialRampToValueAtTime(.0001, t + len); n.connect(b).connect(g).connect(out); n.start(t); n.stop(t + len); };
   const hz = m => 440 * 2 ** ((m - 69) / 12), beat = 60 / 104;
   const chords = [[50, 62, 66, 69], [47, 62, 66, 71], [43, 59, 62, 67], [45, 61, 64, 69]], dark = [[47, 59, 62, 66], [43, 59, 62, 67], [40, 59, 64, 67], [42, 58, 61, 66]];
-  for (let bar = 0; bar * beat * 4 < 86; bar++) {
-    const t = bar * beat * 4, attack = t > 31 && t < 55, c = (attack ? dark : chords)[bar % 4], late = 1 - seg(t, 82, 88) * .6;
+  for (let bar = 0; bar * beat * 4 < 94; bar++) {
+    const t = bar * beat * 4, attack = t > 31 && t < 55, c = (attack ? dark : chords)[bar % 4], late = 1 - seg(t, 90, 96) * .6;
     note(t, hz(c[0] - 12), beat * 4, .16 * late); note(t, hz(c[0]), beat * 3.6, .08 * late, "triangle");
     for (let i = 0; i < 8; i++) { const m = c[1 + [0, 1, 2, 1, 0, 2, 1, 2][i]]; note(t + i * beat / 2, hz(m), 1.1, (i % 2 ? .05 : .075) * late, "triangle"); note(t + i * beat / 2, hz(m + 12), .5, .018 * late); }
-    if (t > 8.5 && t < 83) for (let i = 0; i < 4; i++) { hiss(t + (i + .5) * beat, .06, .03, 7000); if (i % 2 === 0) { const o = ctx.createOscillator(), g = ctx.createGain(), k = t + i * beat; o.frequency.setValueAtTime(110, k); o.frequency.exponentialRampToValueAtTime(45, k + .12); g.gain.setValueAtTime(.16, k); g.gain.exponentialRampToValueAtTime(.0001, k + .2); o.connect(g).connect(out); o.start(k); o.stop(k + .2); } }
+    if (t > 8.5 && t < 91) for (let i = 0; i < 4; i++) { hiss(t + (i + .5) * beat, .06, .03, 7000); if (i % 2 === 0) { const o = ctx.createOscillator(), g = ctx.createGain(), k = t + i * beat; o.frequency.setValueAtTime(110, k); o.frequency.exponentialRampToValueAtTime(45, k + .12); g.gain.setValueAtTime(.16, k); g.gain.exponentialRampToValueAtTime(.0001, k + .2); o.connect(g).connect(out); o.start(k); o.stop(k + .2); } }
   }
   const key = t => hiss(t, .03, .09, 2600 + rand() * 900, 2000, 2), click = t => { hiss(t, .025, .22, 3200, 1800, 2); note(t, 240, .05, .08); };
   const tick = (t, f = 1250) => note(t, f, .12, .05), swoosh = t => hiss(t, .8, .07, 300, 1500, .8);
-  for (const s of [4.6, 17.6, 31, 64.4, 78.4]) swoosh(s + .4);
+  for (const s of [4.6, 17.6, 31, 64.4, 77.4]) swoosh(s + .4);
   for (let i = 0; i < 8; i++) key(9 + 1.3 + (i + 1) * .11);
   click(9 + 3.4); for (let i = 0; i < 6; i++) tick(9 + 3.7 + i * .06, 900 + i * 60);
   for (let i = 0; i < 12; i++) tick(21.6 + i * .09, 700 + (i % 3) * 80); tick(28.4, 1560);
   for (let i = 0; i < 5; i++) { tick(34.9 + i * .22); note(34.6 + 9 + i * .42, 196, .3, .12, "triangle"); note(34.6 + 15.8 + i * .42, 175, .3, .12, "triangle"); }
   for (let i = 0; i < 8; i++) hiss(38.9 + i * .16, .35, .04, 600, 1800);
-  tick(56.4, 1100); tick(57.9, 1100); click(68.2 + 2.2); click(68.2 + 4.3); note(75.4, 220, .3, .1, "triangle");
-  [74, 78, 81, 86].forEach((m, i) => note(84.3 + i * .09, hz(m), 3, .06));
+  tick(56.4, 1100); tick(57.9, 1100); for (let i = 0; i < 3; i++) tick(69.3 + i * 1.1, 1100); click(81.2 + 2.2); click(81.2 + 4.3); click(87.4 + 1.8); note(89.5, 220, .3, .1, "triangle");
+  [74, 78, 81, 86].forEach((m, i) => note(92.3 + i * .09, hz(m), 3, .06));
 };
 
 if (location.search.includes("render")) { document.getElementById("controls").remove(); }
