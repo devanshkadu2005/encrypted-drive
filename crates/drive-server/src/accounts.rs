@@ -15,7 +15,8 @@ use axum::{
 };
 use drive_core::{
     account::{
-        Answer, Finish, Hello, Registration, Suite, server_parameters, session_token, valid_user,
+        Answer, Finish, Hello, Recover, Recovered, Recovery, Registration, Suite,
+        server_parameters, session_token, valid_user,
     },
     crypto::{Key, random},
     manifest::Id,
@@ -30,7 +31,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::{Reply, Shared, Store, blocking, internal, now, parse};
 
 const SESSION_SECONDS: i64 = 30 * 24 * 3600;
-/// A password change needs a login this recent.
+/// Changing the password or the recovery code needs a login this recent.
 const FRESH_SECONDS: i64 = 5 * 60;
 /// Login attempts per user name in one window. A successful login resets the count.
 const MAX_ATTEMPTS: u32 = 10;
@@ -68,6 +69,8 @@ pub fn router() -> Router<Arc<Store>> {
         .route("/login/finish", post(login_finish))
         .route("/password/start", post(password_start))
         .route("/password/finish", post(password_finish))
+        .route("/recovery/new", post(recovery_new))
+        .route("/recovery/use", post(recovery_use))
         .route("/logout", post(logout))
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
@@ -127,6 +130,9 @@ impl Accounts {
              ) STRICT;
              CREATE TABLE IF NOT EXISTS sessions (
                  hash BLOB PRIMARY KEY, user INTEGER NOT NULL, created INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS recovery (
+                 user INTEGER PRIMARY KEY, proof BLOB NOT NULL, keystore BLOB NOT NULL
              ) STRICT;",
         )?;
         let fresh = ServerSetup::<Suite>::new(&mut OsRng).serialize().to_vec();
@@ -285,18 +291,65 @@ async fn login_finish(State(s): Shared, body: Bytes) -> Reply<Vec<u8>> {
             .optional()
             .map_err(internal)?
             .ok_or(StatusCode::UNAUTHORIZED)?;
-        let expired = now() - SESSION_SECONDS;
-        db.execute("DELETE FROM sessions WHERE created <= ?1", [expired])
-            .map_err(internal)?;
-        db.execute(
-            "INSERT INTO sessions VALUES (?1, ?2, ?3)",
-            (hash, user, now()),
-        )
-        .map_err(internal)?;
+        add_session(&db, hash, user)?;
         drop(db);
         let mut logins = s.accounts.logins.lock().unwrap();
         logins.attempts.remove(&login.name);
         encode(&keystore)
+    })
+    .await
+}
+
+fn add_session(db: &Connection, hash: [u8; 32], user: i64) -> Reply<()> {
+    let expired = now() - SESSION_SECONDS;
+    db.execute("DELETE FROM sessions WHERE created <= ?1", [expired])
+        .map_err(internal)?;
+    db.execute(
+        "INSERT INTO sessions VALUES (?1, ?2, ?3)",
+        (hash, user, now()),
+    )
+    .map_err(internal)?;
+    Ok(())
+}
+
+async fn recovery_new(State(s): Shared, session: Session, body: Bytes) -> Reply<Vec<u8>> {
+    session.check_fresh()?;
+    let new: Recovery = parse(&body)?;
+    blocking(move || {
+        let db = s.db.lock().unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO recovery VALUES (?1, ?2, ?3)",
+            (session.user, token_hash(&new.proof), &new.keystore),
+        )
+        .map_err(internal)?;
+        encode(&())
+    })
+    .await
+}
+
+/// A login by recovery code. Guesses aren't limited, because nobody can guess 128 random bits,
+/// and a limit would let strangers block the owner. The answer to a wrong name, a wrong code and
+/// an account without a code is the same.
+async fn recovery_use(State(s): Shared, body: Bytes) -> Reply<Vec<u8>> {
+    let request: Recover = parse(&body)?;
+    blocking(move || {
+        let db = s.db.lock().unwrap();
+        let found = db.query_row(
+            "SELECT u.id, r.keystore FROM users u JOIN recovery r ON r.user = u.id
+             WHERE u.name = ?1 AND r.proof = ?2",
+            (&request.user, token_hash(&request.proof)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        );
+        let Some((user, keystore)) = found.optional().map_err(internal)? else {
+            return encode(&None::<Recovered>);
+        };
+        let token: Key = random();
+        add_session(&db, token_hash(&token), user)?;
+        drop(db);
+        // Whoever forgot the password has probably used up the attempts, and logs in next.
+        let mut logins = s.accounts.logins.lock().unwrap();
+        logins.attempts.remove(&request.user);
+        encode(&Some(Recovered { token, keystore }))
     })
     .await
 }
